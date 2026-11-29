@@ -44,7 +44,7 @@ test('selecting a candidate retains slide settings, chart editing, logging, and 
     return json(route,{error:`unexpected ${p}`},404);
   });
   await page.goto(base);await upload(page);await page.locator('#region-area').waitFor({state:'visible'});
-  await page.locator('[data-choice-id="choice"]').click();await page.locator('#region-select-button').click();
+  await page.locator('#region-use-only-button').click();
   await page.waitForFunction(()=>document.querySelector('#status-badge').dataset.state==='analyzed');
   assert.deepEqual(selected,{snapshotId:'snapshot',choiceId:'choice'});
   assert.match(await page.locator('#slide-size-report').textContent(),/여백/);

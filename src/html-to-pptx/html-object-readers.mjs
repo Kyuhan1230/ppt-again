@@ -1,5 +1,5 @@
 // Runs inside a script-disabled browser. This is repository-owned measurement code.
-export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,allowTableOverlay=false,nativeAliases=[],charts=[],lineEffects=[],triangleTemplates={},tablesOnly=false,slideOffset=0}) {
+export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,allowTableOverlay=false,nativeAliases=[],charts=[],lineEffects=[],triangleTemplates={},tablesOnly=false,slideOffset=0,rootDecorationPaths=[]}) {
   const editable=['editable-slides-v1','editable-slides-v2'].includes(profile),declared=editable||profile==='project-data-v1';
   const diagnostics=[];
   const issue=(code,message,slideId=null,nodeId=null,sourceRef=null)=>diagnostics.push({code,severity:'error',slideId,nodeId,sourceRef,message});
@@ -513,6 +513,7 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
       if(st.backgroundClip==='text')at('UNSUPPORTED_OBJECT','글자 윤곽으로 자르는 배경은 지원하지 않습니다.');
       for(const pseudo of ['::before','::after']){
         const ps=getComputedStyle(el,pseudo);if(['none','normal'].includes(ps.content)||ps.display==='none'||ps.visibility==='hidden'||Number(ps.opacity)===0)continue;
+        if(el===root&&rootDecorationPaths.includes(root.dataset.sourcePath))continue;
         if(ps.content==='""'){
           const sides=['Top','Right','Bottom','Left'],hasPaint=visibleColor(ps.backgroundColor)||ps.backgroundImage!=='none'||ps.borderImageSource!=='none'||visibleOutline(ps)||ps.boxShadow!=='none'||sides.some(side=>parseFloat(ps[`border${side}Width`])>0&&visibleColor(ps[`border${side}Color`]));
           if(!hasPaint)continue;
