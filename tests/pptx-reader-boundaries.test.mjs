@@ -52,7 +52,7 @@ test('one PPT retains inherited layer order and mixed object identity across rea
 
 test('unused workbook stays fatal and chart image fallback never runs before whole-package validation',async()=>{
   const parts=await mixedFixture();
-  update(parts,'ppt/charts/chart1.xml',x=>x.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/>'));
+  update(parts,'ppt/charts/chart1.xml',x=>x.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/><c:style val="9"/>'));
   parts['ppt/embeddings/unrelated.xlsx']=zipSync({'[Content_Types].xml':strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')});
   let calls=0;const result=await readPptx(zipSync(parts),{allowPartial:true},{renderChartImages:async()=>{calls++;return [];}});
   assert.equal(result.status,'failed');assert.equal(result.model,null);assert.equal(calls,0);
@@ -62,7 +62,7 @@ test('unused workbook stays fatal and chart image fallback never runs before who
 
 test('a verified unsupported chart is replaced in place after the surrounding objects are read',async()=>{
   const parts=await mixedFixture();
-  update(parts,'ppt/charts/chart1.xml',x=>x.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/>'));
+  update(parts,'ppt/charts/chart1.xml',x=>x.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/><c:style val="9"/>'));
   let calls=0,passed=[];
   const result=await readPptx(zipSync(parts),{allowPartial:true},{renderChartImages:async (_bytes,charts)=>{
     calls++;passed=charts;return charts.map(chart=>({...chart,bytes:Buffer.from(image.split(',')[1],'base64')}));
@@ -72,12 +72,12 @@ test('a verified unsupported chart is replaced in place after the surrounding ob
   assert.equal(chart?.kind,'image');assert.ok(result.model.assets.some(a=>a.id===chart.content.assetId));
   assert.ok(nodes.find(n=>n.id==='title').zOrder<chart.zOrder);
   assert.ok(nodes.find(n=>n.id==='native-table').zOrder<chart.zOrder);
-  assert.ok(result.diagnostics.some(d=>d.reasonKey==='PPTX_CHART_IMAGE_FALLBACK'&&d.objectName==='native-chart'));
+  assert.ok(result.diagnostics.some(d=>d.reasonKey==='PPTX_CHART_NATIVE_PRESERVED'&&d.objectName==='native-chart'));
 });
 
 test('unused external relationship is rejected before any chart fallback even in partial mode',async()=>{
   const parts=await mixedFixture();
-  update(parts,'ppt/charts/chart1.xml',x=>x.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/>'));
+  update(parts,'ppt/charts/chart1.xml',x=>x.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/><c:style val="9"/>'));
   update(parts,'ppt/slides/_rels/slide1.xml.rels',x=>x.replace('</Relationships>','<Relationship Id="unused-outside" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.invalid/private.png" TargetMode="External"/></Relationships>'));
   let calls=0;const result=await readPptx(zipSync(parts),{allowPartial:true},{renderChartImages:async()=>{calls++;return [];}});
   assert.equal(result.status,'failed');assert.equal(result.model,null);assert.equal(calls,0);

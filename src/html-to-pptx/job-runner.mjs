@@ -2,8 +2,9 @@ import {fork,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import fs from 'node:fs/promises';
 import {validSizePolicy} from './size-policy-input.mjs';
+import {HTML_INPUT_MAX_BYTES} from './input-limits.mjs';
 const execute=promisify(execFile),MiB=1024*1024;
-const operations=new Set(['analyze-html','inspect-html','verify-html-selection','analyze-html-selection','analyze-pptx','export-pptx','read-pptx','export-html']);
+const operations=new Set(['analyze-html','inspect-html','verify-html-selection','analyze-html-selection','analyze-pptx','export-pptx','read-pptx','export-html','inspect-chart','edit-chart']);
 // The observed worker and browser memory budget is 2 GiB; sampling can
 // briefly overshoot it and is not an OS-enforced memory cap.
 export const conversionLimits=Object.freeze({timeoutMs:180000,oldSpaceMb:512,maxRssBytes:2048*MiB,rssIntervalMs:1000,closeGraceMs:1000});
@@ -13,14 +14,18 @@ const failure=(code,statusCode=400,cause)=>Object.assign(new Error(code,{cause})
 // These checks run before fork. No input can select a program, handler or limits.
 function validateInput(operation,input){
   if(!operations.has(operation))throw failure('INPUT_INVALID');
-  if(operation==='analyze-html'||operation==='inspect-html'||operation==='verify-html-selection'||operation==='analyze-html-selection'){
-    if(!input||typeof input.html!=='string'||!Array.isArray(input.assets??[]))throw failure('INPUT_INVALID');
+  if(operation==='inspect-chart'||operation==='edit-chart'){
+    if(!input||typeof input.html!=='string'||typeof input.slideId!=='string'||!input.slideId||input.slideId.length>512||typeof input.nodeId!=='string'||!input.nodeId||input.nodeId.length>512)throw failure('INPUT_INVALID');
+    if(Buffer.byteLength(input.html)>HTML_INPUT_MAX_BYTES)throw failure('INPUT_LIMIT',413);
+    if(operation==='edit-chart'&&(!Array.isArray(input.edits)||input.edits.length>10000||typeof input.expectedFingerprint!=='string'||input.expectedFingerprint.length!==64||!input.geometry||typeof input.geometry!=='object'))throw failure('INPUT_INVALID');
+  }else if(operation==='analyze-html'||operation==='inspect-html'||operation==='verify-html-selection'||operation==='analyze-html-selection'){
+    if(!input||typeof input.html!=='string'||!Array.isArray(input.assets??[])||input.capturePreview!==undefined&&typeof input.capturePreview!=='boolean')throw failure('INPUT_INVALID');
     if(input.pageMode!==undefined&&(operation!=='analyze-html'||input.pageMode!=='paginate'||input.slideSelector!=null||
       input.snapshotId!==undefined||input.choiceId!==undefined))throw failure('INPUT_INVALID');
     if(input.sizePolicy!==undefined&&!validSizePolicy(input.sizePolicy))throw failure('INPUT_INVALID');
     if(input.viewport!==undefined&&(!input.viewport||typeof input.viewport!=='object'||Array.isArray(input.viewport)||Object.keys(input.viewport).some(key=>!['width','height'].includes(key))||!Number.isSafeInteger(input.viewport.width)||!Number.isSafeInteger(input.viewport.height)||input.viewport.width<1||input.viewport.height<1||input.viewport.width>8192||input.viewport.height>8192))throw failure('INPUT_INVALID');
     if(operation!=='analyze-html'||input.pageMode==='paginate'){
-      const allowed=new Set(['html','assets','slideSelector','allowTableOverlay','viewport','sizePolicy',
+      const allowed=new Set(['html','assets','slideSelector','allowTableOverlay','capturePreview','viewport','sizePolicy',
         ...(['verify-html-selection','analyze-html-selection'].includes(operation)?['snapshotId','choiceId']:[]),
         ...(input.pageMode==='paginate'?['pageMode']:[])]);
       if(Object.keys(input).some(key=>!allowed.has(key))||(input.assets??[]).length>4096)throw failure('INPUT_INVALID');
@@ -28,7 +33,7 @@ function validateInput(operation,input){
       if(input.allowTableOverlay!==undefined&&typeof input.allowTableOverlay!=='boolean')throw failure('INPUT_INVALID');
     }
     if(['verify-html-selection','analyze-html-selection'].includes(operation)&&(typeof input.snapshotId!=='string'||input.snapshotId.length>128||typeof input.choiceId!=='string'||input.choiceId.length>128))throw failure('INPUT_INVALID');
-    if(Buffer.byteLength(input.html)>16*MiB)throw failure('INPUT_LIMIT',413);
+    if(Buffer.byteLength(input.html)>HTML_INPUT_MAX_BYTES)throw failure('INPUT_LIMIT',413);
     let total=0;
     for(const asset of input.assets??[]){
       if(!asset||!(asset.bytes instanceof Uint8Array))throw failure('INPUT_INVALID');
@@ -161,9 +166,10 @@ export async function runConversion({input,operation,signal,limits={}}={}){
   }catch(error){throw Object.assign(error,{resourceUsage});}
   active++;let retainSlotUntilClose=false;
   try{return await new Promise((resolve,reject)=>{
-    const child=fork(new URL('./conversion-worker.mjs',import.meta.url),[],{serialization:'advanced',stdio:['ignore','ignore','ignore','ipc'],execArgv:[`--max-old-space-size=${config.oldSpaceMb}`],windowsHide:true,detached:process.platform!=='win32'});
+    const child=fork(new URL('./conversion-worker.mjs',import.meta.url),[],{serialization:'advanced',stdio:['ignore','ignore','pipe','ipc'],execArgv:[`--max-old-space-size=${config.oldSpaceMb}`],windowsHide:true,detached:process.platform!=='win32'});
     resourceUsage.workerPid=child.pid??null;
-    let result=null,error=null,stoppedAt=null,grace=null,sampling=null,finishing=false,force=null,failSafe=null,observerError=null;
+    let result=null,error=null,stoppedAt=null,grace=null,sampling=null,finishing=false,force=null,failSafe=null,observerError=null,workerStderr='';
+    child.stderr?.setEncoding('utf8');child.stderr?.on('data',chunk=>{workerStderr=(workerStderr+chunk).slice(-16384);});
     const owned=new Map();
     const stop=(reason)=>{
       if(finishing||stoppedAt!==null)return;
@@ -220,13 +226,19 @@ export async function runConversion({input,operation,signal,limits={}}={}){
       if(message?.type==='browser'&&Number.isSafeInteger(message.pid)&&message.pid>0){resourceUsage.browserPid=message.pid;sample();}
       if(stoppedAt!==null)return;
       if(message?.type==='result')result=message.result;
-      if(message?.type==='error'){const failed=failure(['INPUT_LIMIT','INPUT_INVALID','STALE_INSPECTION','REGION_UNSUPPORTED','JOB_CLEANUP_FAILED'].includes(message.code)?message.code:'JOB_FAILED',message.code==='INPUT_LIMIT'?413:message.code==='INPUT_INVALID'?400:message.code==='STALE_INSPECTION'?409:message.code==='REGION_UNSUPPORTED'?422:500,message.error);if(Array.isArray(message.diagnostics))failed.diagnostics=message.diagnostics;stop(failed);}
+      if(message?.type==='error'){
+        const allowed=['INPUT_LIMIT','INPUT_INVALID','STALE_INSPECTION','REGION_UNSUPPORTED','JOB_CLEANUP_FAILED','CHART_EDIT_CONFLICT','PRESERVED_PREVIEW_CHANGED','POWERPOINT_BUSY','POWERPOINT_UNAVAILABLE','POWERPOINT_TIMEOUT','POWERPOINT_OPEN_FAILED','POWERPOINT_SECURITY_FAILED','POWERPOINT_CHART_NOT_FOUND','POWERPOINT_EXPORT_FAILED','CHART_SHARED_DATA_UNSUPPORTED','ABORTED'];
+        const status=message.code==='INPUT_LIMIT'?413:message.code==='INPUT_INVALID'?400:['STALE_INSPECTION','CHART_EDIT_CONFLICT','PRESERVED_PREVIEW_CHANGED','POWERPOINT_BUSY','CHART_SHARED_DATA_UNSUPPORTED','ABORTED'].includes(message.code)?409:message.code==='REGION_UNSUPPORTED'?422:500;
+        const failed=failure(allowed.includes(message.code)?message.code:'JOB_FAILED',status,message.error);if(Array.isArray(message.diagnostics))failed.diagnostics=message.diagnostics;stop(failed);
+      }
     });
     child.once('error',cause=>stop(failure('JOB_FAILED',500,cause)));
     child.once('close',async code=>{
       finishing=true;clearTimeout(timeout);clearTimeout(grace);clearTimeout(failSafe);clearInterval(observer);signal?.removeEventListener('abort',abort);
       if(sampling)await sampling;
       if(force)await force;
+      const heapExhausted=/FATAL ERROR:[^\r\n]*(?:heap out of memory|allocation failed[^\r\n]*heap)/i.test(workerStderr);workerStderr='';
+      if(heapExhausted&&!signal?.aborted&&!['JOB_CANCELLED','JOB_TIMEOUT'].includes(error?.code))error=failure('JOB_MEMORY_LIMIT',413);
       if(!error&&observerError){
         error=observerError;
         // A completed worker has already closed its runtime before sending a result.

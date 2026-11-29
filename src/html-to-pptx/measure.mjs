@@ -2,6 +2,7 @@ import {diagnostic,validateModel} from './model.mjs';
 import {resolveAsset} from './assets.mjs';
 import {identifyFontMappings,installedNativeAliases} from './font-profiles.mjs';
 import {captureDecorations} from './decorations.mjs';
+import {isPartialSlideError} from './partial-policy.mjs';
 import {measureSvgInput,measureSvgFragments} from './svg-slides.mjs';
 import {collectFontAssets} from './font-assets.mjs';
 import {normalizeWoff2Fonts} from './woff2-fonts.mjs';
@@ -9,7 +10,17 @@ import {applyFallbackFont} from './fallback-font.mjs';
 import {renderChartSvg} from './charts.mjs';
 import {officeCompatiblePresetGradient,presetVectorMarkup} from './preset-vector.mjs';
 import {safeError} from './error-log.mjs';
-import {parse} from 'parse5';
+import {validatePreservedChart} from './preserved-chart.mjs';
+import {validateNativeEquation,equationPreviewFromNode,fingerprintEquationPreview} from './native-equations.mjs';
+import {validateGradientEllipsePreview} from './native-gradient-ellipse.mjs';
+import {createPackageBudget} from './package-budget.mjs';
+import {triangleMarkerMarkup,validTriangleEnds} from './native-triangle-arrows.mjs';
+
+const triangleTemplates=Object.fromEntries(['sm','med','lg'].flatMap(width=>['sm','med','lg'].map(length=>{
+  const end={width,length};if(!validTriangleEnds({begin:end}))throw new Error('Invalid triangle template');
+  return [`${width}:${length}`,triangleMarkerMarkup('ppt-triangle-template',end)];
+})));
+import {parseHtml as parse} from './html-parser.mjs';
 import {attribute,walkHtml} from './input.mjs';
 import {scanHtmlRegions} from './html-region-scan.mjs';
 import {measurePage} from './html-object-readers.mjs';
@@ -23,8 +34,9 @@ export function scopeEmbeddedModelErrors(errors,slides){
 export async function measureInput(input,runtime,options={}) {
   const result={model:null,measurements:[],environment:{...runtime.environment},diagnostics:[...input.diagnostics],previews:[]};
   const normalize=()=>{
-    const fitted=normalizeSlideSizes(result.model,result.measurements,input.sizePolicy);
+    const {normalizationWarnings=[],...fitted}=normalizeSlideSizes(result.model,result.measurements,input.sizePolicy);
     Object.assign(result,fitted);
+    for(const warning of normalizationWarnings)result.diagnostics.push(diagnostic(warning.code,'크기를 조정한 수식의 상속 글꼴 크기는 원본과 다를 수 있습니다.',{slideId:warning.slideId,nodeId:warning.nodeId},'warning'));
     if(fitted.sizePolicy.originalAspectMismatch)result.diagnostics.push({...diagnostic('UNSUPPORTED_OBJECT','원본 PPT 크기 정보와 모든 장표의 비율이 다릅니다. 사용자가 지정한 출력 크기에 맞추었습니다.',{},'warning'),reasonKey:'SIZE_ORIGINAL_ASPECT_OVERRIDE'});
   };
   let fallbackFonts=[];
@@ -84,6 +96,7 @@ export async function measureInput(input,runtime,options={}) {
   let session;
   try {
     session=options.session??await runtime.render(input,{viewport:options.viewport});
+    if(session.usedPrintLayout)result.diagnostics.push(diagnostic('PRINT_LAYOUT_USED','숨겨진 장표를 읽기 위해 작성된 인쇄용 배치를 사용했습니다. 화면과 결과를 비교해 주세요.',{},'warning'));
     const deck=input.profile==='static-slides-v1'&&!options.validateSelection
       ?await findSlideDeck(session.page,input.source.slideSelector??undefined):null;
     if(input.profile==='static-slides-v1')fallbackFonts=options.fallbackFonts??await applyFallbackFont(session.page,installedNativeAliases(),deck?.frames.map(f=>f.path));
@@ -301,10 +314,11 @@ export async function measureInput(input,runtime,options={}) {
         }
       },displays);
     }
+    const svgFontMappings=[];
     const observe=async(selector,slideOffset=0)=>{
     let timer;
     const measured=await Promise.race([
-      session.page.evaluate(measurePage,{selector,slideOffset,profile:input.profile,timeoutMs:runtime.timeoutMs,sourceHadScripts:session.sourceHadScripts,allowTableOverlay:input.allowTableOverlay===true,nativeAliases:installedNativeAliases(),charts:input.charts??[]}),
+      session.page.evaluate(measurePage,{selector,slideOffset,profile:input.profile,timeoutMs:runtime.timeoutMs,sourceHadScripts:session.sourceHadScripts,allowTableOverlay:input.allowTableOverlay===true,nativeAliases:installedNativeAliases(),charts:input.charts??[],lineEffects:input.lineEffects??[],triangleTemplates}),
       new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('측정 제한 시간 초과')),Math.max(15000,runtime.timeoutMs));})
     ]).finally(()=>clearTimeout(timer));
     if(measured.layoutSnapshot){
@@ -315,6 +329,7 @@ export async function measureInput(input,runtime,options={}) {
     const slots=measured.slides.flatMap(slide=>slide.nodes.filter(n=>n.kind==='image'&&n.content.inlineSvg&&n.sourceRef.path).map(n=>({slideId:slide.id,path:n.sourceRef.path,renderScale:measured.measurements.find(m=>m.slideId===slide.id)?.renderScale})));
     if(slots.length){
       const svg=await measureSvgFragments(session,{selector,timeoutMs:runtime.timeoutMs,slots});
+      svgFontMappings.push(...(svg.fontMappings??[]));
       measured.diagnostics.push(...svg.diagnostics);
       for(const font of svg.fonts){
         const prior=measured.fonts.find(f=>f.family===font.family);
@@ -364,7 +379,7 @@ export async function measureInput(input,runtime,options={}) {
     const selfLocalFamilies=[...new Set(input.fontFaces.filter(f=>f.selfLocal).map(f=>f.family))].filter(family=>input.fontFaces.filter(f=>f.family===family).every(f=>f.selfLocal));
     const availableNative=await session.page.evaluate(async names=>{const available=[];for(const name of names){try{await new FontFace('__native_probe',`local(${JSON.stringify(name)})`).load();available.push(name);}catch{}}return available;},[...new Set([...mappings.map(m=>m.nativeLocalName),...selfLocalFamilies])]);
     result.environment.fonts=(measured.fonts??[]).map(font=>selfLocalFamilies.includes(font.family)&&availableNative.includes(font.family)?{...font,custom:false}:font);
-    result.environment.fontMappings=mappings.filter(m=>availableNative.includes(m.nativeLocalName));
+    result.environment.fontMappings=[...mappings.filter(m=>availableNative.includes(m.nativeLocalName)),...svgFontMappings];
     result.model={version:measured.slides.some(s=>s.nodes.some(n=>['table','chart'].includes(n.kind)))?2:1,sourceDigest:input.source.sha256,slides:measured.slides,assets:[...input.assets]};
     if(['editable-slides-v1','editable-slides-v2'].includes(input.profile))result.model.pptxSizeEmu=input.pptxSizeEmu;
     for(const slide of result.model.slides) {
@@ -380,7 +395,7 @@ export async function measureInput(input,runtime,options={}) {
           if(n.kind==='image')n.content.assetId=input.assetRefs.find(r=>r.slideId===slide.id&&r.nodeId===n.id)?.assetId??null;
         }
         if(n.content.inlineSvg) {
-          try{const a=resolveAsset(`data:image/svg+xml;base64,${Buffer.from(officeCompatiblePresetGradient(n.content.inlineSvg)).toString('base64')}`);if(!result.model.assets.some(x=>x.id===a.id))result.model.assets.push(a);const candidate=input.presetVectors?.find(v=>v.slideId===slide.id&&v.nodeId===n.id)?.vector,geometry=candidate&&presetVectorMarkup(candidate),native=candidate&&['ellipse','downArrow','rightArrow'].includes(candidate.shape)&&Math.abs(geometry.width-n.boxCssPx.w)<.1&&Math.abs(geometry.height-n.boxCssPx.h)<.1;n.content={assetId:a.id,...(n.content.artworkOnly?{artworkOnly:true}:{}),...(native?{editableVector:candidate}:{})};if(native)result.diagnostics=result.diagnostics.filter(d=>!(d.code==='PPTX_SHAPE_IMAGE_APPROXIMATED'&&d.slideId===slide.id&&d.nodeId===n.id));}
+          try{const a=resolveAsset(`data:image/svg+xml;base64,${Buffer.from(officeCompatiblePresetGradient(n.content.inlineSvg)).toString('base64')}`);if(!result.model.assets.some(x=>x.id===a.id))result.model.assets.push(a);const candidate=input.presetVectors?.find(v=>v.slideId===slide.id&&v.nodeId===n.id)?.vector,geometry=candidate&&presetVectorMarkup(candidate),native=candidate&&['ellipse','downArrow','rightArrow','leftBrace','leftBracket'].includes(candidate.shape)&&Math.abs(geometry.width-n.boxCssPx.w)<.1&&Math.abs(geometry.height-n.boxCssPx.h)<.1;n.content={assetId:a.id,...(n.content.artworkOnly?{artworkOnly:true}:{}),...(native?{editableVector:candidate}:{})};if(native)result.diagnostics=result.diagnostics.filter(d=>!(d.code==='PPTX_SHAPE_IMAGE_APPROXIMATED'&&d.slideId===slide.id&&d.nodeId===n.id));}
           catch(e){result.diagnostics.push(diagnostic('UNSUPPORTED_OBJECT',e.message,{slideId:slide.id,nodeId:n.id,sourceRef:n.sourceRef}));}
         }
         if(n.content.inlinePng){try{const a=resolveAsset(n.content.inlinePng);if(!result.model.assets.some(x=>x.id===a.id))result.model.assets.push(a);n.content={assetId:a.id,artworkOnly:true};}catch(e){result.diagnostics.push(diagnostic('UNSUPPORTED_OBJECT',e.message,{slideId:slide.id,nodeId:n.id,sourceRef:n.sourceRef}));}}
@@ -392,16 +407,43 @@ export async function measureInput(input,runtime,options={}) {
         slide.nodes.push({id,kind:'group',boxCssPx:{x,y,w:Math.max(...children.map(n=>n.boxCssPx.x+n.boxCssPx.w))-x,h:Math.max(...children.map(n=>n.boxCssPx.y+n.boxCssPx.h))-y},zOrder:Math.min(...children.map(n=>n.zOrder)),content:{},style:{},sourceRef:{slideId:slide.id,elementId:groupId},parentId:null});
       }
     }
+    // The HTML carrier is untrusted. Bind it only to its unique, currently
+    // measured image and recheck every native payload before it can reach PPT.
+    const preservedBudget=createPackageBudget();
+    for(const marker of input.preservedNative??[]){
+      const slides=result.model.slides.filter(s=>s.id===marker.slideId),nodes=slides.length===1?slides[0].nodes.filter(n=>n.id===marker.nodeId):[];
+      const node=nodes.length===1?nodes[0]:null,loc={slideId:marker.slideId,nodeId:marker.nodeId,sourceRef:node?.sourceRef};
+      try{
+        if(node?.kind!=='image')throw Object.assign(new Error('보존된 객체의 그림을 찾을 수 없습니다.'),{code:'PRESERVED_PREVIEW_CHANGED'});
+        const asset=result.model.assets.find(a=>a.id===node.content.assetId),preview=equationPreviewFromNode(node,asset);
+        if(marker.kind==='chart'){
+          const valid=validatePreservedChart(marker.payload,{budget:preservedBudget}),a=preview.appearance;
+          if(asset.mime!=='image/png'||preview.assetSha256!==valid.previewSha256||preview.opacity!==1||Object.values(preview.crop).some(Boolean)||a.rounding||a.rotation||a.radius||a.borderWidth||a.fill!=='transparent'||a.backgroundImage!=='none'||a.shadow||a.effects)throw Object.assign(new Error('차트 미리보기가 변경되어 원본 차트로 복원할 수 없습니다.'),{code:'PRESERVED_PREVIEW_CHANGED'});
+          if(valid.precisionRisk)result.diagnostics.push(diagnostic('PPTX_CHART_PRECISION_RISK','일부 차트 값은 자릿수가 길어 Excel에서 편집하거나 다시 저장할 때 정밀도가 달라질 수 있습니다.',loc,'warning'));
+        }else if(marker.kind==='gradientEllipse'){
+          validateGradientEllipsePreview(marker.payload,node,asset);
+          result.diagnostics.push(diagnostic('PPTX_GRADIENT_NATIVE_PRESERVED','HTML에서는 타원을 그림으로 표시하며 PowerPoint에서 채움과 테두리를 편집할 수 있습니다.',loc,'warning'));
+        }else{
+          validateNativeEquation(marker.payload);
+          const size=marker.payload.previewSize;
+          if(!size||Math.abs(preview.width-size.width)>.05||Math.abs(preview.height-size.height)>.05||marker.payload.previewHash!==fingerprintEquationPreview({...preview,width:size.width,height:size.height}))throw Object.assign(new Error('수식 미리보기가 변경되어 원본 수식으로 복원할 수 없습니다.'),{code:'PRESERVED_PREVIEW_CHANGED'});
+        }
+        node.content.preservedNative={kind:marker.kind,payload:marker.payload};
+      }catch(error){result.diagnostics.push(diagnostic(error.code??'INPUT_INVALID',error.message,loc));}
+    }
     await attachFonts();
+    const slideIds=new Set(result.model.slides.map(s=>s.id)),errors=result.diagnostics.filter(d=>d.severity==='error');
+    const excluded=new Set(errors.filter(d=>isPartialSlideError(d,slideIds)).map(d=>d.slideId));
+    const included=new Set(result.model.slides.filter(s=>!excluded.has(s.id)).map(s=>s.id));
     const captureSlideArtifacts=async(selector,slides,measurements)=>{
-    if(!result.diagnostics.some(d=>d.severity==='error')) {
-      for(const slide of slides)for(const node of slide.nodes.filter(n=>n.kind==='image'&&n.content.tableBackground)){
+    if(included.size&&errors.every(d=>isPartialSlideError(d,slideIds))) {
+      for(const slide of slides.filter(s=>included.has(s.id)))for(const node of slide.nodes.filter(n=>n.kind==='image'&&n.content.tableBackground)){
         const target=session.page.locator('[data-source-path='+JSON.stringify(node.sourceRef.path)+']');
         const originalRootStyle=await session.page.evaluate(({selector,path})=>{const el=[...document.querySelectorAll('[data-source-path]')].find(e=>e.dataset.sourcePath===path),root=[...document.querySelectorAll(selector)].find(r=>r.contains(el));if(!root)throw new Error('Table slide not found');const old=root.getAttribute('style'),marks=[],rules=[];for(const cell of el.querySelectorAll('td,th'))for(const pseudo of ['::before','::after']){const ps=getComputedStyle(cell,pseudo);let glyph='';try{glyph=JSON.parse(ps.content);}catch{}if(!/^[→←↑↓❯❮]$/u.test(glyph))continue;let mark=marks.find(m=>m.el===cell);if(!mark){mark={el:cell,old:cell.getAttribute('data-pptagain-pseudo'),id:String(marks.length)};marks.push(mark);cell.setAttribute('data-pptagain-pseudo',mark.id);}rules.push(`[data-pptagain-mask] [data-pptagain-pseudo="${mark.id}"]${pseudo}{color:${ps.color}!important;-webkit-text-fill-color:${ps.color}!important}`);}root.style.setProperty('position','fixed','important');root.style.setProperty('left','0','important');root.style.setProperty('top','0','important');root.style.setProperty('margin','0','important');el.setAttribute('data-pptagain-mask','');const style=document.createElement('style');style.setAttribute('data-pptagain-mask-style','');style.textContent='[data-pptagain-mask], [data-pptagain-mask] * { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; }'+rules.join('');document.head.append(style);return {old,marks:marks.map(m=>({path:m.el.dataset.sourcePath,old:m.old}))};},{selector,path:node.sourceRef.path});
         let bytes;try{const clip=await target.boundingBox();if(!clip||clip.x<0||clip.y<0||clip.width<=0||clip.height<=0)throw new Error('Table outside slide');bytes=await session.page.screenshot({clip,animations:'disabled',scale:'css',omitBackground:true});}finally{await session.page.evaluate(({selector,path,state})=>{const el=[...document.querySelectorAll('[data-source-path]')].find(e=>e.dataset.sourcePath===path),root=[...document.querySelectorAll(selector)].find(r=>r.contains(el));el.removeAttribute('data-pptagain-mask');for(const m of state.marks){const cell=[...el.querySelectorAll('[data-source-path]')].find(e=>e.dataset.sourcePath===m.path);if(cell){if(m.old===null)cell.removeAttribute('data-pptagain-pseudo');else cell.setAttribute('data-pptagain-pseudo',m.old);}}document.querySelector('[data-pptagain-mask-style]')?.remove();if(state.old===null)root.removeAttribute('style');else root.setAttribute('style',state.old);},{selector,path:node.sourceRef.path,state:originalRootStyle});}
         const asset=resolveAsset('data:image/png;base64,'+bytes.toString('base64'));if(!result.model.assets.some(a=>a.id===asset.id))result.model.assets.push(asset);node.content={assetId:asset.id};
       }
-      await captureDecorations(session,{...result.model,slides},measurements,selector);
+      await captureDecorations(session,{...result.model,slides},measurements,selector,included);
     }
     if(runtime.capture&&!result.diagnostics.some(d=>d.code==='SLIDE_ROOT_REQUIRED')) {
       for(const [index,m] of measurements.entries()) {
@@ -425,6 +467,10 @@ export async function measureInput(input,runtime,options={}) {
     if(!result.diagnostics.some(d=>d.severity==='error')&&result.model?.slides.length){
       if(!options.deferSizeNormalization)normalize();
       const validation=validateModel(result.model);
+      for(const e of validation.errors)result.diagnostics.push(diagnostic('INPUT_INVALID',`${e.path}: ${e.message}`));
+    }
+    if(errors.length&&included.size&&errors.every(d=>isPartialSlideError(d,slideIds))){
+      const validation=validateModel({...result.model,slides:result.model.slides.filter(s=>included.has(s.id))});
       for(const e of validation.errors)result.diagnostics.push(diagnostic('INPUT_INVALID',`${e.path}: ${e.message}`));
     }
     result.environment.previewKind='source';

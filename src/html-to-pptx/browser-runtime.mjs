@@ -1,9 +1,17 @@
+import {findSlideDeck} from './html-slide-deck.mjs';
 import {chromium} from 'playwright-core';
 import os from 'node:os';
 import {renderInput} from './render-input.mjs';
 import {sha256} from './assets.mjs';
 
-export async function createBrowserRuntime({channel='msedge',executablePath,capture=true,timeoutMs=5000,checkLimits=false,onBrowserProcess}={}) {
+export function renderNavigationTimeout(byteLength,explicit){
+  if(explicit!==undefined)return explicit;
+  return Math.min(30000,5000+Math.max(0,Math.ceil(byteLength/(1024*1024))-1)*1500);
+}
+
+export async function createBrowserRuntime(configuration={}) {
+  const {channel='msedge',executablePath,capture=true,timeoutMs=5000,checkLimits=false,onBrowserProcess}=configuration;
+  const navigationTimeout=Object.hasOwn(configuration,'timeoutMs')?timeoutMs:undefined;
   const options={headless:true,...(executablePath?{executablePath}:{channel})};
   const owned=onBrowserProcess?await chromium.launchServer({...options,host:'127.0.0.1'}):null;
   if(owned)onBrowserProcess(owned.process().pid);
@@ -31,7 +39,46 @@ export async function createBrowserRuntime({channel='msedge',executablePath,capt
         blocked.push(route.request().url());return route.abort();
       });
       try{
-        await page.goto('https://html-input.invalid/document',{waitUntil:'load',timeout:timeoutMs});
+        try{
+          await page.goto('https://html-input.invalid/document',{waitUntil:'load',timeout:renderNavigationTimeout(Buffer.byteLength(rendered.html),navigationTimeout)});
+        }catch(error){
+          const timedOut=error?.name==='TimeoutError',code=timedOut?'BROWSER_LOAD_TIMEOUT':'BROWSER_NAVIGATION_FAILED';
+          throw Object.assign(new Error(timedOut?'브라우저에서 장표를 불러오는 시간이 초과됐습니다.':'브라우저에서 장표를 열지 못했습니다.',{cause:error}),{code,reasonKey:code});
+        }
+        let usedPrintLayout=false;
+        // A deck can provide an explicit, script-free print layout for its
+        // normally navigated slides. Use it only when it exposes every marked
+        // slide; otherwise preserve the ordinary screen rendering and errors.
+        if(input.profile==='static-slides-v1'&&rendered.sourceHadScripts&&!input.source.slideSelector&&!await findSlideDeck(page)&&!await page.evaluate(()=>{const roots=[...document.querySelectorAll('[data-slide]')];return roots.length>1&&roots.every(root=>root.parentElement===roots[0].parentElement&&getComputedStyle(root).position==='absolute');})){
+          const states=requireComplete=>{
+            const roots=[...document.querySelectorAll('[data-slide]')];
+            if(roots.length>200)return [];
+            return roots.map(root=>{
+              const style=getComputedStyle(root),rect=root.getBoundingClientRect();
+              let visible=style.visibility==='visible'&&style.display!=='none'&&root.getClientRects().length>0&&rect.width>0&&rect.height>0;
+              for(let el=root;visible&&el;el=el.parentElement){
+                const st=getComputedStyle(el);
+                if(Number(st.opacity)===0||st.display==='none'||st.visibility!=='visible'){visible=false;break;}
+                if(el!==root){
+                  if(st.clipPath!=='none'){visible=false;break;}
+                  const box=el.getBoundingClientRect(),clipped=axis=>['hidden','clip','scroll','auto'].includes(st[axis]);
+                  const hiddenX=requireComplete?(rect.left<box.left-.05||rect.right>box.right+.05):(rect.right<=box.left||rect.left>=box.right);
+                  const hiddenY=requireComplete?(rect.top<box.top-.05||rect.bottom>box.bottom+.05):(rect.bottom<=box.top||rect.top>=box.bottom);
+                  if(clipped('overflowX')&&hiddenX||clipped('overflowY')&&hiddenY)visible=false;
+                }
+              }
+              return {visible,left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom};
+            });
+          };
+          const screen=await page.evaluate(states,false);
+          if(screen.length>1&&screen.some(state=>state.visible)&&screen.some(state=>!state.visible)){
+            await page.emulateMedia({media:'print'});
+            const printed=await page.evaluate(states,true);
+            const overlaps=printed.some((a,i)=>printed.slice(i+1).some(b=>Math.min(a.right,b.right)-Math.max(a.left,b.left)>.05&&Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>.05));
+            usedPrintLayout=printed.length===screen.length&&printed.every(state=>state.visible)&&!overlaps;
+            if(!usedPrintLayout)await page.emulateMedia({media:'screen'});
+          }
+        }
         if(checkLimits){
           const exceeds=await page.evaluate(({selector,svgPaths})=>{
             const elements=document.body.querySelectorAll('*');if(elements.length>100000)return true;
@@ -43,7 +90,7 @@ export async function createBrowserRuntime({channel='msedge',executablePath,capt
           },{selector:input.source.slideSelector??'[data-slide]',svgPaths:input.profile==='svg-slides-v1'?input.svgRootPaths:null});
           if(exceeds){limitExceeded=true;throw Object.assign(new Error('INPUT_LIMIT'),{code:'INPUT_LIMIT'});}
         }
-        return {page,context,sourceHadScripts:rendered.sourceHadScripts,blocked};
+        return {page,context,sourceHadScripts:rendered.sourceHadScripts,usedPrintLayout,blocked};
       }
       catch(e){await context.close();throw e;}
     },

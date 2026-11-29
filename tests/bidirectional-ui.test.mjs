@@ -4,6 +4,7 @@ import {once} from 'node:events';
 import fs from 'node:fs/promises';
 import {chromium} from 'playwright-core';
 import {createHtmlServer} from '../src/html-to-pptx/server.mjs';
+import {conversionLimits} from '../src/html-to-pptx/job-runner.mjs';
 import {readPptx} from '../src/html-to-pptx/read-pptx.mjs';
 import {inspectPptxIndependently} from './inspect-pptx.mjs';
 const chart={type:'bar',categories:['Review','Plan'],series:[{name:'Total',values:[8,0],color:'#164e63'}],title:'Current values',legend:true,axes:{min:0,max:20,majorUnit:4}};
@@ -12,8 +13,37 @@ let app,browser;
 before(async()=>{app=await createHtmlServer({port:0});browser=await chromium.launch({channel:'msedge',headless:true});});
 after(async()=>{await browser?.close();await app?.close();});
 async function select(page,name,buffer){await page.locator('#html-file').setInputFiles({name,mimeType:name.endsWith('.pptx')?'application/vnd.openxmlformats-officedocument.presentationml.presentation':'text/html',buffer:Buffer.from(buffer)});}
-async function analyze(page){await page.waitForFunction(()=>['analyzed','failed'].includes(document.getElementById('status-badge').dataset.state));assert.equal(await page.locator('#status-badge').getAttribute('data-state'),'analyzed',await page.locator('#diagnostic-list').textContent());}
-async function download(page){const pending=page.waitForEvent('download');await page.locator('#download-button').click();const file=await pending,bytes=await fs.readFile(await file.path());await page.waitForFunction(()=>document.getElementById('status-badge').dataset.state==='generated');return {name:file.suggestedFilename(),bytes};}
+async function analyze(page,options){await page.waitForFunction(()=>['analyzed','failed'].includes(document.getElementById('status-badge').dataset.state),undefined,options);assert.equal(await page.locator('#status-badge').getAttribute('data-state'),'analyzed',await page.locator('#diagnostic-list').textContent());}
+async function download(page,options){
+ const pending=page.waitForEvent('download',options);pending.catch(()=>{});
+ await page.locator('#download-button').click();
+ await page.waitForFunction(()=>['generated','failed'].includes(document.getElementById('status-badge').dataset.state),undefined,options);
+ assert.equal(await page.locator('#status-badge').getAttribute('data-state'),'generated',await page.locator('#status-message').textContent());
+ const file=await pending,bytes=await fs.readFile(await file.path());return {name:file.suggestedFilename(),bytes};
+}
+test('the screen warns when automatic conversion records cannot be saved',async()=>{
+ const failingLog=await createHtmlServer({port:0,errorLogger:async()=>true,conversionLogger:async()=>false});
+ const context=await browser.newContext({acceptDownloads:true}),page=await context.newPage();try{
+  await page.goto(failingLog.url);await select(page,'example.html',source);await analyze(page);
+  assert.match(await page.locator('#status-message').textContent(),/자동 기록을 저장하지 못했습니다/);
+  await download(page);
+  assert.match(await page.locator('#status-message').textContent(),/자동 기록을 저장하지 못했습니다/);
+ }finally{await context.close();await failingLog.close();}
+});
+test('conversion history can be downloaded after a successful conversion and after a failure',async()=>{
+ const context=await browser.newContext({acceptDownloads:true}),page=await context.newPage();try{
+  await page.goto(app.url);await select(page,'history.html',source);await analyze(page);await download(page);
+  const pending=page.waitForEvent('download');await page.locator('#conversion-log-button').click();
+  const file=await pending,text=await fs.readFile(await file.path(),'utf8');
+  assert.match(text,/history\.html/);assert.match(text,/분석/);assert.match(text,/변환/);assert.match(text,/완료/);
+  await page.route('**/api/analyze',route=>route.fulfill({status:400,json:{error:'입력 크기를 확인해 주세요.'}}));
+  await select(page,'failed.pptx','not a presentation');
+  await page.waitForFunction(()=>document.getElementById('status-badge').dataset.state==='failed');
+  const failed=page.waitForEvent('download');await page.locator('#conversion-log-button').click();
+  const failedFile=await failed,failedText=await fs.readFile(await failedFile.path(),'utf8');
+  assert.match(failedText,/failed\.pptx/);assert.match(failedText,/입력 크기를 확인/);
+ }finally{await context.close();}
+});
 test('file picker remains keyboard accessible and clearly named after selection',async()=>{
  const context=await browser.newContext(),page=await context.newPage();try{
   await page.goto(app.url);const picker=page.locator('.file-area').getByLabel(/파일/);
@@ -87,13 +117,32 @@ test('file selection starts analysis and switches from upload to preview automat
   await page.locator('#delete-button').click();await page.waitForFunction(()=>document.getElementById('status-badge').dataset.state==='deleted');
  }finally{await context.close();}
 });
-test('dropping a single file starts analysis and multiple files cannot retain an old download',async()=>{
- const context=await browser.newContext(),page=await context.newPage();try{
-  await page.goto(app.url);await page.locator('.file-area').dispatchEvent('drop',{dataTransfer:await page.evaluateHandle(html=>{const data=new DataTransfer();data.items.add(new File([html],'drop.html',{type:'text/html'}));return data;},source)});
-  await analyze(page);assert.equal(await page.locator('#download-button').isEnabled(),true);
-  const deleted=page.waitForResponse(r=>r.request().method()==='DELETE'&&r.url().includes('/api/jobs/'));
-  await page.locator('.file-area').dispatchEvent('drop',{dataTransfer:await page.evaluateHandle(()=>{const data=new DataTransfer();data.items.add(new File(['a'],'a.html'));data.items.add(new File(['b'],'b.html'));return data;})});await deleted;
-  assert.equal(await page.locator('#download-button').isDisabled(),true);assert.match(await page.locator('#status-message').textContent(),/한 개/);
+test('a multiple-file drop is rejected while the identified previous job remains downloadable',async()=>{
+ const context=await browser.newContext({acceptDownloads:true}),page=await context.newPage();page.setDefaultTimeout(120000);
+ let analyses=0;const deletions=[];
+ page.on('request',request=>{
+  const pathname=new URL(request.url()).pathname;
+  if(request.method()==='POST'&&pathname==='/api/analyze')analyses++;
+  if(request.method()==='DELETE'&&pathname.startsWith('/api/jobs/'))deletions.push(pathname);
+ });
+ try{
+  await page.goto(app.url);
+  const analyzed=page.waitForResponse(response=>response.request().method()==='POST'&&new URL(response.url()).pathname==='/api/analyze');
+  await page.locator('.file-area').dispatchEvent('drop',{dataTransfer:await page.evaluateHandle(html=>{const data=new DataTransfer();data.items.add(new File([html],'drop.html',{type:'text/html'}));return data;},source)});
+  const job=await (await analyzed).json();assert.ok(job.id);await analyze(page);assert.equal(await page.locator('#download-button').isEnabled(),true);
+  await page.locator('.file-area').dispatchEvent('drop',{dataTransfer:await page.evaluateHandle(()=>{const data=new DataTransfer();data.items.add(new File(['a'],'a.html'));data.items.add(new File(['b'],'b.html'));return data;})});
+  assert.match(await page.locator('#status-message').textContent(),/한 개.*현재 작업은 유지/);
+  assert.equal(await page.locator('#file-label').textContent(),'drop.html');
+  assert.deepEqual(await page.locator('#html-file').evaluate(input=>[...input.files].map(file=>file.name)),['drop.html']);
+  assert.equal(await page.locator('#download-button').isEnabled(),true);
+  const stillStored=await page.evaluate(async id=>{const response=await fetch(`/api/jobs/${id}`);return {status:response.status,job:await response.json()};},job.id);
+  assert.equal(stillStored.status,200);assert.equal(stillStored.job.id,job.id);assert.equal(stillStored.job.fileName,'drop.html');
+  const exported=page.waitForRequest(request=>request.method()==='POST'&&new URL(request.url()).pathname==='/api/export');
+  const result=await download(page,{timeout:120000});assert.equal((await exported).postDataJSON().jobId,job.id);assert.equal(result.name,'drop.pptx');
+  const ppt=await inspectPptxIndependently(result.bytes);
+  assert.ok(ppt.slides.some(slide=>slide.objects.some(object=>object.kind==='text'&&object.text.includes('Current review'))));
+  assert.equal(analyses,1);assert.deepEqual(deletions,[]);
+  await page.locator('#delete-button').click();await page.waitForFunction(()=>document.getElementById('status-badge').dataset.state==='deleted');
  }finally{await context.close();}
 });
 test('repeated warnings are grouped into slide ranges without hiding errors',async()=>{
@@ -117,14 +166,16 @@ test('partial export button describes omitted slides and downloads the supported
 });
 test('one file screen downloads editable tables/charts in both directions and retains current HTML edits',async()=>{
  const context=await browser.newContext({acceptDownloads:true}),page=await context.newPage();
+ // Allow the worker's full limit plus time to report and clean up.
+ const conversionWait={timeout:conversionLimits.timeoutMs+60_000};
  try{
-  await page.goto(app.url);await select(page,'review.html',source);assert.equal(await page.locator('#html-options').isVisible(),true);await analyze(page);
-  const ppt=await download(page);assert.equal(ppt.name,'review.pptx');const audit=await inspectPptxIndependently(ppt.bytes);assert.equal(audit.nativeTableCount,1);assert.equal(audit.nativeChartCount,1);assert.equal(audit.pictureCount,0);
+  await page.goto(app.url);await select(page,'review.html',source);assert.equal(await page.locator('#html-options').isVisible(),true);await analyze(page,conversionWait);
+  const ppt=await download(page,conversionWait);assert.equal(ppt.name,'review.pptx');const audit=await inspectPptxIndependently(ppt.bytes);assert.equal(audit.nativeTableCount,1);assert.equal(audit.nativeChartCount,1);assert.equal(audit.pictureCount,0);
   const original=await readPptx(ppt.bytes);assert.equal(original.status,'parsed');
-  await select(page,'revised.pptx',ppt.bytes);assert.equal(await page.locator('#pptx-options').isVisible(),true);assert.equal(await page.locator('#html-options').isHidden(),true);await analyze(page);assert.equal(await page.locator('#download-button').textContent(),'HTML 다운로드');
-  const html=await download(page);assert.equal(html.name,'revised.html');const text=html.bytes.toString('utf8');assert.match(text,/script-src 'none'/);assert.match(text,/data-chart-for/);assert.doesNotMatch(text,/<script[^>]*src=/);
+  await select(page,'revised.pptx',ppt.bytes);assert.equal(await page.locator('#pptx-options').isVisible(),true);assert.equal(await page.locator('#html-options').isHidden(),true);await analyze(page,conversionWait);assert.equal(await page.locator('#download-button').textContent(),'HTML 다운로드');
+  const html=await download(page,conversionWait);assert.equal(html.name,'revised.html');const text=html.bytes.toString('utf8');assert.match(text,/script-src 'none'/);assert.match(text,/data-chart-for/);assert.doesNotMatch(text,/<script[^>]*src=/);
   const edited=text.replace('>120<','>135<').replace(/(<script\b[^>]*data-chart-for[^>]*>)([\s\S]*?)(<\/script>)/g,(_,start,json,end)=>{const c=JSON.parse(json);c.series[0].values[1]=7;return start+JSON.stringify(c)+end;});assert.notEqual(edited,text);
-  await select(page,'current.html',edited);assert.equal(await page.locator('#html-options').isVisible(),true);await analyze(page);const output=await download(page),current=await readPptx(output.bytes);assert.equal(current.status,'parsed',JSON.stringify(current.diagnostics));
+  await select(page,'current.html',edited);assert.equal(await page.locator('#html-options').isVisible(),true);await analyze(page,conversionWait);const output=await download(page,conversionWait),current=await readPptx(output.bytes);assert.equal(current.status,'parsed',JSON.stringify(current.diagnostics));
   const nodes=current.model.slides[0].nodes;assert.equal(nodes.find(n=>n.kind==='table').content.cells[1].text,'135');assert.deepEqual(nodes.find(n=>n.kind==='chart').content.series[0].values,[8,7]);
   assert.deepEqual(nodes.find(n=>n.id==='fixed').content,original.model.slides[0].nodes.find(n=>n.id==='fixed').content);assert.deepEqual(nodes.find(n=>n.id==='fixed').boxCssPx,original.model.slides[0].nodes.find(n=>n.id==='fixed').boxCssPx);
   await page.locator('#delete-button').click();await page.waitForFunction(()=>document.getElementById('status-badge').dataset.state==='deleted');assert.equal(app.jobs.size,0);assert.equal(await page.locator('#download-button').isDisabled(),true);

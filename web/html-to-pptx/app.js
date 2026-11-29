@@ -1,11 +1,35 @@
 import {renderDiagnostics,validBounds} from './diagnostic-view.js';
 import {selectedFileState,sourceType} from './input-policy.js';
+import {mountChartExactEditor} from './chart-exact-editor.js';
 const $=id=>document.getElementById(id);
 $('quality-note').hidden=true;
 const hints=[...document.querySelectorAll('.hint-wrap')];
 for(const hint of hints){for(const event of ['pointerenter','focusin','click'])hint.addEventListener(event,()=>{delete hint.dataset.dismissed;});}
 document.addEventListener('keydown',event=>{if(event.key==='Escape')for(const hint of hints)if(hint.matches(':hover')||hint.contains(document.activeElement))hint.dataset.dismissed='true';});
-let revision=0,controller=null,currentJob=null,busy=false,selectedChoiceId=null,selectableJobId=null,activeRequestId=null;
+let revision=0,controller=null,currentJob=null,busy=false,activeOperationId=null,selectedChoiceId=null,selectableJobId=null,activeRequestId=null;
+let chartEditor=null,chartEditorJobId=null,chartEditorIndex=null,chartController=null,activeChartDirty=false,uncertainChartJobId=null;
+let acceptedFile=null,settingsDirty=false,appliedHtmlCache=null,retainedReanalysis=null;
+const chartDrafts=new Map();
+let conversionHistory=[],historyFileName='',logSaveFailed=false;
+const logNotice=job=>{if(job?.logSaved===false)logSaveFailed=true;return logSaveFailed?'자동 기록을 저장하지 못했습니다. 변환 기록 내려받기를 이용해 주세요.':'';};
+function recordConversion(stage,outcome,job,message=''){
+  conversionHistory.push({time:new Date().toLocaleString('ko-KR'),stage,outcome,jobId:job?.id??'',slideCount:job?.slideCount,
+    diagnostics:(job?.diagnostics??[]).map(d=>({code:d.code,slideNumber:d.slideNumber,message:d.message})),message:[message,logNotice(job)].filter(Boolean).join(' ')});
+  $('conversion-log-button').hidden=false;
+}
+$('conversion-log-button').addEventListener('click',()=>{
+  const lines=['변환 기록',`입력 파일: ${historyFileName}`,'문서 내용과 차트 값은 이 기록에 포함하지 않습니다.',''];
+  for(const entry of conversionHistory){
+    lines.push(`[${entry.time}] ${entry.stage}: ${entry.outcome}`);
+    if(entry.jobId)lines.push(`작업 번호: ${entry.jobId}`);
+    if(Number.isInteger(entry.slideCount))lines.push(`장표: ${entry.slideCount}장`);
+    if(entry.message)lines.push(`안내: ${entry.message}`);
+    for(const d of entry.diagnostics)lines.push(`- ${d.slideNumber?`${d.slideNumber}번 장표 · `:''}${d.code}: ${d.message}`);
+    lines.push('');
+  }
+  const url=URL.createObjectURL(new Blob(['\ufeff'+lines.join('\r\n')],{type:'text/plain;charset=utf-8'}));
+  const link=document.createElement('a');link.href=url;link.download='변환-기록.txt';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
 const cleanupJobs=new Set(),cleanupRequests=new Set();let cleanupPromise=null;
 let sessionReady=null;
 const longDeckLimit=20;
@@ -45,19 +69,101 @@ function describeDirection(){
   $('output-help').textContent=source==='pptx'?'지원되는 현재 글자·도형·표·차트를 HTML로 저장합니다. 복잡한 서식과 미지원 객체는 분석에서 알려드립니다.':'지원되는 글자·도형·표·차트를 PowerPoint에서 수정할 수 있습니다. 확인이 필요한 항목은 분석 결과에 표시합니다.';
   $('quality-note').textContent=source==='pptx'?'이 미리보기는 변환된 HTML입니다. 원본 PowerPoint 화면과 차이가 있을 수 있습니다.':'이 미리보기는 입력 HTML입니다. 함께 제공한 지원 정적 TTF·WOFF2 글꼴은 PPT에 포함합니다. 포함되지 않은 글꼴은 사용할 컴퓨터에 설치해야 합니다.';
 }
-function status(state,message){document.body.dataset.phase=state;$('status-badge').dataset.state=state;$('status-badge').textContent=labels[state];$('status-message').textContent=message;}
+function status(state,message){const notice=logNotice();document.body.dataset.phase=state;$('status-badge').dataset.state=state;$('status-badge').textContent=labels[state];$('status-message').textContent=notice&&!message.includes(notice)?`${message} ${notice}`:message;}
 function clearDownload(){$('download-button').disabled=true;$('download-button').hidden=false;$('download-button').textContent=downloadLabel();$('partial-download-button').hidden=true;$('partial-download-button').disabled=true;$('partial-download-note').hidden=true;}
 function jobActions(){$('cancel-button').disabled=!busy;$('delete-button').disabled=(!currentJob&&!cleanupJobs.size&&!cleanupRequests.size)||busy;}
+const hasChartDrafts=()=>Boolean(uncertainChartJobId)||activeChartDirty||[...chartDrafts.values()].some(draft=>draft.pending?.length);
+function syncDownloads(){
+  const pending=hasChartDrafts();
+  const cleaning=cleanupJobs.size>0||cleanupRequests.size>0;
+  $('chart-pending-note').hidden=!pending;
+  $('download-button').disabled=busy||pending||cleaning||settingsDirty||!currentJob?.exportAvailable;
+  $('partial-download-button').disabled=busy||pending||cleaning||settingsDirty||!currentJob?.partialExportAvailable;
+  $('save-edited-html').disabled=busy||pending||cleaning||(!currentJob?.editedHtmlUrl&&appliedHtmlCache===null);
+}
+function clearChartEditor(){chartController?.abort();chartController=null;chartEditor?.destroy();chartEditor=null;chartEditorJobId=null;chartEditorIndex=null;activeChartDirty=false;chartDrafts.clear();$('chart-exact-select').disabled=false;$('chart-exact-area').hidden=true;$('save-edited-html').hidden=true;$('chart-pending-note').hidden=true;}
+function showChartEditor(job){
+  const charts=job.editableCharts??[];
+  if(!charts.length){clearChartEditor();$('save-edited-html').hidden=!job.editedHtmlUrl&&appliedHtmlCache===null;return;}
+  $('chart-exact-area').hidden=false;$('save-edited-html').hidden=!job.editedHtmlUrl&&appliedHtmlCache===null;
+  if(chartEditorJobId===job.id)return;
+  chartEditorJobId=job.id;
+  const select=$('chart-exact-select');select.replaceChildren();
+  for(const chart of charts){const option=document.createElement('option');option.value=String(chart.index);option.textContent=`${chart.slideNumber}번 장표 · 차트 ${chart.number}`;select.append(option);}
+  mountSelectedChart();
+}
+async function reconcileChartJob(jobId,expectedRevision){
+  const message='차트 수정 결과를 확인하지 못했습니다. 잠시 뒤 차트 숫자 원문을 다시 열어 주세요.';
+  const request=new AbortController();chartController?.abort();chartController=request;
+  const timer=setTimeout(()=>request.abort(),10000);
+  let response,job;try{response=await fetch(`/api/jobs/${jobId}`,{signal:request.signal});if(!response.ok)throw new Error();job=await response.json();}catch{throw new Error(message);}
+  finally{clearTimeout(timer);if(chartController===request)chartController=null;}
+  if(expectedRevision!==revision||currentJob?.id!==jobId)throw new DOMException('작업이 바뀌었습니다.','AbortError');
+  if(job.id!==jobId||job.exportStatus==='converting'||!Array.isArray(job.editableCharts)||!job.editableCharts.some(chart=>chart.index===chartEditorIndex))throw new Error(message);
+  uncertainChartJobId=null;showResult(job);
+}
+function mountSelectedChart(){
+  chartController?.abort();chartController=null;
+  if(chartEditor&&chartEditorIndex!==null){const draft=chartEditor.snapshot();if(draft?.pending.length)chartDrafts.set(chartEditorIndex,draft);else chartDrafts.delete(chartEditorIndex);}
+  chartEditor?.destroy();
+  const selected=Number($('chart-exact-select').value),mountedRevision=revision,draft=chartDrafts.get(selected);chartDrafts.delete(selected);chartEditorIndex=selected;activeChartDirty=false;
+  const send=async(route,body)=>{const request=new AbortController();chartController?.abort();chartController=request;try{const response=await apiPost(route,body,request.signal);const data=await response.json();if(!response.ok)throw Object.assign(new Error(data.error??'차트 숫자를 확인하지 못했습니다.'),{serverRejected:true});return data;}finally{if(chartController===request)chartController=null;}};
+  chartEditor=mountChartExactEditor($('chart-exact-editor'),{
+    draft,
+    onDirtyChange:count=>{if(revision===mountedRevision&&chartEditorIndex===selected){activeChartDirty=count>0;syncDownloads();}},
+    load:async()=>{if(revision!==mountedRevision||!currentJob)throw new DOMException('작업이 바뀌었습니다.','AbortError');if(uncertainChartJobId===currentJob.id)await reconcileChartJob(currentJob.id,mountedRevision);return send('/api/chart-inspect',{jobId:currentJob.id,chartIndex:selected});},
+    commit:async edit=>{
+      const jobId=currentJob.id,editRevision=revision,operationId=crypto.randomUUID();activeOperationId=operationId;busy=true;jobActions();syncDownloads();$('analyze-button').disabled=true;$('chart-exact-select').disabled=true;
+      try{
+        const result=await send('/api/chart-edit',{jobId,chartIndex:selected,operationId,...edit});
+        if(revision!==editRevision||currentJob?.id!==jobId)throw new DOMException('작업이 바뀌었습니다.','AbortError');
+        chartDrafts.delete(selected);
+        showResult(result.job);recordConversion('차트 숫자 수정','완료',result.job,`${result.changedCells}개 셀을 수정했습니다.`);
+      }catch(error){
+        if(revision===editRevision&&currentJob?.id===jobId){
+          if(!error.serverRejected){uncertainChartJobId=jobId;syncDownloads();try{await reconcileChartJob(jobId,editRevision);}catch{}}
+          if(revision===editRevision&&currentJob?.id===jobId)recordConversion('차트 숫자 수정','실패',currentJob,error.message);
+        }
+        throw error;
+      }
+      finally{if(activeOperationId===operationId)activeOperationId=null;if(revision===editRevision&&currentJob?.id===jobId){busy=false;jobActions();syncDownloads();$('analyze-button').disabled=false;$('chart-exact-select').disabled=false;}}
+    }
+  });syncDownloads();
+}
+$('chart-exact-select').addEventListener('change',mountSelectedChart);
+$('save-edited-html').addEventListener('click',async()=>{
+  try{let blob;if(currentJob?.editedHtmlUrl){const response=await fetch(currentJob.editedHtmlUrl);if(!response.ok)throw new Error('수정한 HTML을 받지 못했습니다.');blob=await response.blob();}else if(appliedHtmlCache!==null)blob=new Blob([appliedHtmlCache],{type:'text/html;charset=utf-8'});else return;const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='수정한-장표.html';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  catch(error){status('failed',error.message);}
+});
 function rememberCleanup(job){if(job?.id)cleanupJobs.add(job.id);}
 function rememberRequest(){if(activeRequestId){cleanupRequests.add(activeRequestId);activeRequestId=null;}}
 function cleanupOutstanding(){
   if(cleanupPromise)return cleanupPromise;
-  cleanupPromise=(async()=>{let removed=false;while(cleanupRequests.size||cleanupJobs.size){const request=cleanupRequests.size>0,id=request?cleanupRequests.values().next().value:cleanupJobs.values().next().value,response=await apiPost(request?`/api/requests/${id}`:`/api/jobs/${id}`,undefined,undefined,'DELETE');if(!response.ok&&response.status!==404)throw new Error('이전 작업을 정리하지 못했습니다. 다시 시도해 주세요.');if(response.ok)removed=true;(request?cleanupRequests:cleanupJobs).delete(id);}return removed;})().then(removed=>{$('cleanup-note').hidden=true;return removed;}).catch(error=>{$('cleanup-note').textContent='이전 작업을 삭제하지 못했습니다. 작업 삭제를 누르거나 다시 분석해 주세요.';$('cleanup-note').hidden=false;throw error;}).finally(()=>{cleanupPromise=null;jobActions();});
+  cleanupPromise=(async()=>{let removed=false;while(cleanupRequests.size||cleanupJobs.size){const request=cleanupRequests.size>0,id=request?cleanupRequests.values().next().value:cleanupJobs.values().next().value,response=await apiPost(request?`/api/requests/${id}`:`/api/jobs/${id}`,undefined,undefined,'DELETE');if(!response.ok&&response.status!==404)throw new Error('이전 작업을 정리하지 못했습니다. 다시 시도해 주세요.');if(response.ok)removed=true;(request?cleanupRequests:cleanupJobs).delete(id);}return removed;})().then(removed=>{$('cleanup-note').hidden=true;return removed;}).catch(error=>{$('cleanup-note').textContent='이전 작업을 삭제하지 못했습니다. 작업 삭제를 누르거나 다시 분석해 주세요.';$('cleanup-note').hidden=false;throw error;}).finally(()=>{cleanupPromise=null;jobActions();syncDownloads();});
   return cleanupPromise;
 }
-function reset(){revision++;rememberRequest();controller?.abort();rememberCleanup(currentJob);currentJob=null;if(cleanupJobs.size||cleanupRequests.size)void cleanupOutstanding().catch(()=>{});busy=false;selectedChoiceId=null;selectableJobId=null;$('region-reselect-button').hidden=true;$('slide-size-report').hidden=true;$('slide-size-details').hidden=true;$('slide-size-report').textContent='';showPagination();durationNotice(null);jobActions();const file=$('html-file').files[0],selection=selectedFileState(file),type=selection.type;$('analyze-button').disabled=!selection.valid;$('analyze-button').textContent='다시 분석';describeDirection();clearDownload();$('region-area').hidden=true;$('region-map-image').removeAttribute('src');$('preview-area').hidden=true;$('quality-note').hidden=true;$('empty-preview').hidden=false;$('empty-preview').querySelector('p').textContent='파일을 분석하면 미리보기가 표시됩니다.';$('diagnostics').hidden=true;$('diagnostics').open=false;$('diagnostic-list').replaceChildren();$('preview-image').removeAttribute('src');$('file-label').textContent=file?.name??'파일을 여기에 놓거나 선택하세요';status(file&&!selection.valid?'failed':selection.valid?'ready':'idle',selection.message);}
-$('html-file').addEventListener('change',()=>{reset();if(selectedFileState($('html-file').files[0]).valid)$('analyze-form').requestSubmit();});
-for(const id of ['assets','asset-folder','html-page-mode','selector','pptx-font-policy','pptx-allow-partial','slide-size-policy','slide-width','slide-height'])$(id).addEventListener('change',()=>{$('slide-size-custom').hidden=$('slide-size-policy').value!=='custom';reset();if(selectedFileState($('html-file').files[0]).valid)status('ready','설정이 바뀌었습니다. 다시 분석을 눌러 적용하세요.');});
+async function cancelRetainedReanalysis(message){
+  const previous=retainedReanalysis;if(!previous)return;
+  const thisRevision=++revision;rememberRequest();controller?.abort();
+  try{if(cleanupJobs.size||cleanupRequests.size)await cleanupOutstanding();}catch{}
+  if(thisRevision!==revision)return;
+  retainedReanalysis=null;currentJob=previous;settingsDirty=true;busy=false;showResult(previous);
+  status('cancelled',message);jobActions();syncDownloads();$('analyze-button').disabled=false;$('analyze-button').textContent='입력 다시 분석';
+}
+function reset({preserveHistory=false}={}){revision++;rememberRequest();controller?.abort();rememberCleanup(currentJob);currentJob=null;retainedReanalysis=null;settingsDirty=false;appliedHtmlCache=null;uncertainChartJobId=null;if(cleanupJobs.size||cleanupRequests.size)void cleanupOutstanding().catch(()=>{});busy=false;activeOperationId=null;clearChartEditor();if(!preserveHistory){conversionHistory=[];historyFileName='';logSaveFailed=false;$('conversion-log-button').hidden=true;}selectedChoiceId=null;selectableJobId=null;$('region-reselect-button').hidden=true;$('slide-size-report').hidden=true;$('slide-size-details').hidden=true;$('slide-size-report').textContent='';showPagination();durationNotice(null);jobActions();const file=$('html-file').files[0],selection=selectedFileState(file),type=selection.type;$('analyze-button').disabled=!selection.valid;$('analyze-button').textContent='다시 분석';describeDirection();clearDownload();$('region-area').hidden=true;$('region-map-image').removeAttribute('src');$('preview-area').hidden=true;$('quality-note').hidden=true;$('empty-preview').hidden=false;$('empty-preview').querySelector('p').textContent='파일을 분석하면 미리보기가 표시됩니다.';$('diagnostics').hidden=true;$('diagnostics').open=false;$('diagnostic-list').replaceChildren();$('preview-image').removeAttribute('src');$('file-label').textContent=file?.name??'파일을 여기에 놓거나 선택하세요';status(file&&!selection.valid?'failed':selection.valid?'ready':'idle',selection.message);}
+$('html-file').addEventListener('change',()=>{
+  const file=$('html-file').files[0];
+  if(acceptedFile&&file!==acceptedFile&&(hasChartDrafts()||currentJob?.editedHtmlUrl||appliedHtmlCache!==null)&&!window.confirm('새 파일을 선택하면 현재 차트 수정과 미적용 입력이 사라집니다. 필요한 HTML을 저장한 뒤 바꾸시겠습니까?')){
+    const transfer=new DataTransfer();transfer.items.add(acceptedFile);$('html-file').files=transfer.files;return;
+  }
+  acceptedFile=file??null;reset();if(selectedFileState(file).valid)$('analyze-form').requestSubmit();
+});
+for(const id of ['assets','asset-folder','html-page-mode','selector','pptx-font-policy','pptx-allow-partial','slide-size-policy','slide-width','slide-height'])$(id).addEventListener('change',()=>{
+  $('slide-size-custom').hidden=$('slide-size-policy').value!=='custom';
+  if(retainedReanalysis){void cancelRetainedReanalysis('설정이 다시 바뀌어 분석을 중단했습니다. 이전 편집 내용은 유지됩니다.');return;}
+  if(currentJob&&(hasChartDrafts()||currentJob.editedHtmlUrl||appliedHtmlCache!==null)){settingsDirty=true;$('slide-size-report').hidden=true;$('slide-size-details').hidden=true;describeDirection();status('ready',hasChartDrafts()?'설정이 바뀌었습니다. 차트의 미적용 입력을 적용하거나 지운 뒤 다시 분석해 주세요.':'설정이 바뀌었습니다. 이전 편집 내용은 유지되며, 다시 분석을 눌러 적용하세요.');syncDownloads();return;}
+  reset({preserveHistory:true});if(selectedFileState($('html-file').files[0]).valid)status('ready','설정이 바뀌었습니다. 다시 분석을 눌러 적용하세요.');
+});
 function selectedSizePolicy(){
  const mode=$('slide-size-policy').value,policy={mode:'contain'};
  if(mode==='wide')Object.assign(policy,{targetWidthEmu:12192000,targetHeightEmu:6858000});
@@ -68,7 +174,7 @@ function selectedSizePolicy(){
 const dropArea=document.querySelector('.file-area');
 for(const event of ['dragenter','dragover'])dropArea.addEventListener(event,e=>{e.preventDefault();dropArea.classList.add('dragging');});
 for(const event of ['dragleave','drop'])dropArea.addEventListener(event,e=>{e.preventDefault();dropArea.classList.remove('dragging');});
-dropArea.addEventListener('drop',e=>{if(e.dataTransfer.files.length!==1){$('html-file').value='';reset();status('failed','HTML 또는 PPTX 파일 한 개를 선택해 주세요.');return;}$('html-file').files=e.dataTransfer.files;$('html-file').dispatchEvent(new Event('change',{bubbles:true}));});
+dropArea.addEventListener('drop',e=>{if(e.dataTransfer.files.length!==1){status('failed','HTML 또는 PPTX 파일 한 개를 선택해 주세요. 현재 작업은 유지됩니다.');return;}$('html-file').files=e.dataTransfer.files;$('html-file').dispatchEvent(new Event('change',{bubbles:true}));});
 const base64=buffer=>{const bytes=new Uint8Array(buffer);let binary='';for(let i=0;i<bytes.length;i+=32768)binary+=String.fromCharCode(...bytes.subarray(i,i+32768));return btoa(binary);};
 function showSlide(index,diagnostic=null){
  const slide=currentJob.slides[index];if(!slide?.previewUrl)return;
@@ -83,9 +189,12 @@ function resultMessages(job){
   const inputStopped=pptx&&failed&&!job.slides.length&&!job.exportAvailable&&!job.partialExportAvailable;
   const htmlAvailable=pptx&&job.exportAvailable;
   const replaced=htmlAvailable&&(job.diagnostics??[]).some(d=>d.code==='PPTX_OBJECT_PLACEHOLDER');
+  const omitted=!visible&&(job.diagnostics??[]).some(d=>d.reasonKey==='PPTX_PREVIEW_SKIPPED_SIZE'||d.code==='HTML_PREVIEW_UNAVAILABLE');
+  const omittedStatus=pptx?(replaced?'HTML을 다운로드할 수 있지만 일부 객체가 경고 표시로 대체됩니다. 크기가 커 미리보기를 생략했습니다.':'HTML 변환은 가능합니다. 크기가 커 미리보기를 생략했습니다.'):`${job.fileName}에서 장표 ${job.slideCount}장을 확인했습니다. 크기가 커 미리보기를 생략했습니다.`;
+  const omittedEmpty=failed?'미리보기를 생략했습니다. 아래 진단에서 변환을 막는 항목을 확인하세요.':pptx?(replaced?'미리보기를 생략했습니다. 다운로드할 HTML의 일부 객체는 경고 표시로 대체됩니다.':'미리보기를 생략했습니다. 다운로드한 HTML에서 배치를 확인하세요.'):'미리보기를 생략했습니다. 변환한 PPT에서 배치를 확인하세요.';
   return {
-    status:inputStopped?'입력 분석 중단: HTML과 미리보기 생성 안 됨. 아래 진단에서 원인을 확인하세요.':replaced?`HTML을 다운로드할 수 있지만 일부 객체가 경고 표시로 대체됩니다.${visible?' 미리보기와 진단을 확인하세요.':' 미리보기 렌더링도 실패했습니다. 아래 진단을 확인하세요.'}`:htmlAvailable&&!visible?'HTML 변환은 가능합니다. 미리보기 렌더링만 실패했습니다.':failed?(pptx?'변환을 막는 항목이 있습니다. 아래 진단에서 해당 장표와 원인을 확인하세요.':'아래 항목을 수정하거나 장표 영역을 지정한 뒤 다시 분석하세요.'):`${job.fileName}에서 장표 ${job.slideCount}장을 확인했습니다.`,
-    empty:inputStopped?'입력 분석 중단: HTML과 미리보기 생성 안 됨. 원본 PowerPoint 이미지는 제공되지 않습니다.':replaced?'미리보기 렌더링에 실패했습니다. 다운로드할 HTML의 일부 객체도 경고 표시로 대체됩니다. 아래 진단을 확인하세요.':htmlAvailable?'미리보기 렌더링에 실패했지만 HTML은 다운로드할 수 있습니다. 다운로드 후 배치를 확인하세요.':job.partialExportAvailable?'일부 장표는 다운로드할 수 있지만 미리보기는 없습니다. 아래 진단과 제외 장표를 확인하세요.':'미리보기를 만들지 못했습니다. 아래 원인별 진단을 확인하세요. 원본 PowerPoint 이미지는 제공되지 않습니다.'
+    status:inputStopped?'입력 분석 중단: HTML과 미리보기 생성 안 됨. 아래 진단에서 원인을 확인하세요.':omitted&&!failed&&job.exportAvailable?omittedStatus:replaced?`HTML을 다운로드할 수 있지만 일부 객체가 경고 표시로 대체됩니다.${visible?' 미리보기와 진단을 확인하세요.':' 미리보기 렌더링도 실패했습니다. 아래 진단을 확인하세요.'}`:htmlAvailable&&!visible?'HTML 변환은 가능합니다. 미리보기 렌더링만 실패했습니다.':failed?(pptx?'변환을 막는 항목이 있습니다. 아래 진단에서 해당 장표와 원인을 확인하세요.':'아래 항목을 수정하거나 장표 영역을 지정한 뒤 다시 분석하세요.'):`${job.fileName}에서 장표 ${job.slideCount}장을 확인했습니다.`,
+    empty:inputStopped?'입력 분석 중단: HTML과 미리보기 생성 안 됨. 원본 PowerPoint 이미지는 제공되지 않습니다.':omitted?omittedEmpty:replaced?'미리보기 렌더링에 실패했습니다. 다운로드할 HTML의 일부 객체도 경고 표시로 대체됩니다. 아래 진단을 확인하세요.':htmlAvailable?'미리보기 렌더링에 실패했지만 HTML은 다운로드할 수 있습니다. 다운로드 후 배치를 확인하세요.':job.partialExportAvailable?'일부 장표는 다운로드할 수 있지만 미리보기는 없습니다. 아래 진단과 제외 장표를 확인하세요.':'미리보기를 만들지 못했습니다. 아래 원인별 진단을 확인하세요. 원본 PowerPoint 이미지는 제공되지 않습니다.'
   };
 }
 const uncertaintyText={
@@ -134,7 +243,7 @@ function showRegions(job){
   $('slide-size-report').hidden=true;$('slide-size-details').hidden=true;
   $('region-reselect-button').hidden=true;
   $('preview-area').hidden=true;$('quality-note').hidden=true;$('empty-preview').hidden=true;$('diagnostics').hidden=true;
-  $('region-area').hidden=false;status('selection-required','변환할 장표 범위를 선택해 주세요.');
+  $('region-area').hidden=false;status('selection-required',['변환할 장표 범위를 선택해 주세요.',logNotice(job)].filter(Boolean).join(' '));
   const inspection=job.inspection,regions=inspection.regions??[],choices=inspection.choices??[];
   const names=new Map(regions.map((r,i)=>[r.id,`영역 ${i+1}`]));
   const byId=new Map(regions.map(r=>[r.id,r]));
@@ -145,7 +254,7 @@ function showRegions(job){
   const list=$('region-list'),overlays=$('region-map-overlays');list.replaceChildren();overlays.replaceChildren();
   const selectChoice=id=>{if(busy)return;const choice=choices.find(c=>c.id===id);if(!choice?.convertible)return;selectedChoiceId=id;
     for(const button of list.querySelectorAll('button'))button.setAttribute('aria-pressed',String(button.dataset.choiceId===id));
-    for(const button of overlays.querySelectorAll('button'))button.setAttribute('aria-pressed',String(choice.regionIds.includes(button.dataset.regionId)));
+    for(const button of overlays.querySelectorAll('button'))button.setAttribute('aria-pressed',String((choice.regionIds??[]).includes(button.dataset.regionId)));
     $('region-select-button').disabled=false;
   };
   for(const choice of choices){
@@ -194,14 +303,16 @@ function showResult(job){
   hideRegions();
   $('region-reselect-button').hidden=selectableJobId!==job.id;
   durationNotice(job.slideCount);
-  currentJob=job;const messages=resultMessages(job);status(job.status,messages.status);
+  currentJob=job;const messages=resultMessages(job);status(job.status,[messages.status,settingsDirty?'설정 변경을 적용하려면 다시 분석해 주세요.':'',logNotice(job)].filter(Boolean).join(' '));
+  showChartEditor(job);
   describeDirection();showPagination(job.pagination);$('download-button').textContent=downloadLabel();
-  const policy=job.sizePolicy,report=$('slide-size-report');report.hidden=!policy;
-  if(policy){const source=job.pagination?.sizeSource==='default-16:9'?'문서 분할 기본 크기 16:9':({original:'원본 PPT 크기', 'first-slide':'첫 장 크기',custom:'사용자 선택'}[policy.source]??'선택한 크기');const inch=n=>Number((n/914400).toFixed(2)),color=(policy.marginColor??'#FFFFFF').toUpperCase();report.textContent=`PPT 크기 ${inch(policy.targetWidthEmu)} × ${inch(policy.targetHeightEmu)}인치 (${source}) · 비율 유지 · 가운데 배치 · 여백 ${color==='#FFFFFF'?'흰색':color}${policy.originalAspectMismatch?' · 원본 PPT 크기 정보와 장표 비율이 다름':''}`;const list=$('slide-size-list');list.replaceChildren();for(const [i,s] of (policy.slides??[]).entries()){const item=document.createElement('li'),scale=Number.isFinite(s.physicalScale)?`PPT 물리 크기 ${Math.round(s.physicalScale*100)}% (CSS 96dpi 기준)`:'PPT 물리 배율 확인 불가',margin=Number.isFinite(s.offsetXEmu)&&Number.isFinite(s.offsetYEmu)?`좌우 여백 각 ${inch(s.offsetXEmu)}인치, 위아래 여백 각 ${inch(s.offsetYEmu)}인치`:'여백 크기 확인 불가';item.textContent=`${i+1}번: ${scale}, ${margin}`;list.append(item);}$('slide-size-details').hidden=!list.children.length;}else $('slide-size-details').hidden=true;
+  const policy=job.sizePolicy,report=$('slide-size-report');report.hidden=!policy||settingsDirty;
+  if(policy){const source=job.pagination?.sizeSource==='default-16:9'?'문서 분할 기본 크기 16:9':({original:'원본 PPT 크기', 'first-slide':'첫 장 크기',custom:'사용자 선택'}[policy.source]??'선택한 크기');const inch=n=>Number((n/914400).toFixed(2)),color=(policy.marginColor??'#FFFFFF').toUpperCase();report.textContent=`PPT 크기 ${inch(policy.targetWidthEmu)} × ${inch(policy.targetHeightEmu)}인치 (${source}) · 비율 유지 · 가운데 배치 · 여백 ${color==='#FFFFFF'?'흰색':color}${policy.originalAspectMismatch?' · 원본 PPT 크기 정보와 장표 비율이 다름':''}`;const list=$('slide-size-list');list.replaceChildren();for(const [i,s] of (policy.slides??[]).entries()){const item=document.createElement('li'),scale=Number.isFinite(s.physicalScale)?`PPT 물리 크기 ${Math.round(s.physicalScale*100)}% (CSS 96dpi 기준)`:'PPT 물리 배율 확인 불가',margin=Number.isFinite(s.offsetXEmu)&&Number.isFinite(s.offsetYEmu)?`좌우 여백 각 ${inch(s.offsetXEmu)}인치, 위아래 여백 각 ${inch(s.offsetYEmu)}인치`:'여백 크기 확인 불가';item.textContent=`${i+1}번: ${scale}, ${margin}`;list.append(item);}$('slide-size-details').hidden=settingsDirty||!list.children.length;}else $('slide-size-details').hidden=true;
   if(job.previewKind==='source')$('quality-note').textContent='입력 HTML 미리보기입니다. PPT의 크기와 여백은 위 안내를 확인해 주세요.';
   jobActions();
   $('download-button').disabled=!job.exportAvailable;$('download-button').hidden=Boolean(job.partialExportAvailable);
   $('partial-download-button').hidden=!job.partialExportAvailable;$('partial-download-button').disabled=!job.partialExportAvailable;$('partial-download-note').hidden=!job.partialExportAvailable;
+  syncDownloads();
   if(job.partialExportAvailable){$('partial-download-button').textContent=`변환 가능한 ${job.partialSlideCount}장만 받기`;$('partial-download-note').textContent=`전체 ${job.slideCount}장 중 오류가 있는 ${job.excludedSlideNumbers.join(', ')}번 장표는 빠집니다. 원래 순서를 유지합니다.`;}
   $('diagnostic-list').replaceChildren();$('diagnostics').hidden=!job.diagnostics.length;
   renderDiagnostics({document,container:$('diagnostic-list'),summary:$('diagnostic-summary'),diagnostics:job.diagnostics,slides:job.slides,onSelectSlide:(index,diagnostic)=>{showSlide(index,diagnostic);$('preview-area').scrollIntoView({block:'nearest',behavior:'smooth'});}});
@@ -210,20 +321,25 @@ function showResult(job){
 }
 $('analyze-form').addEventListener('submit',async event=>{
   event.preventDefault();const file=$('html-file').files[0];if(!file||$('analyze-button').disabled)return;
+  if(uncertainChartJobId){status('ready','차트 수정 결과를 확인해야 합니다. 차트 숫자 원문을 다시 열어 확인해 주세요.');return;}
+  if(hasChartDrafts()){status('ready','적용하지 않은 차트 숫자를 먼저 적용하거나 지운 뒤 다시 분석해 주세요.');return;}
+  clearChartEditor();historyFileName=file.name;
   showPagination();
-  const thisRevision=++revision,previousJob=currentJob;controller?.abort();controller=new AbortController();const signal=controller.signal;selectableJobId=null;$('region-reselect-button').hidden=true;$('slide-size-report').hidden=true;$('slide-size-details').hidden=true;busy=true;jobActions();clearDownload();hideRegions();$('preview-area').hidden=true;$('quality-note').hidden=true;$('empty-preview').hidden=false;$('empty-preview').querySelector('p').textContent='입력을 분석하고 있습니다.';$('preview-image').removeAttribute('src');$('analyze-button').disabled=true;$('analyze-button').textContent='장표를 분석하고 있습니다…';status('analyzing','글꼴과 이미지를 읽고 실제 장표 배치를 확인하고 있습니다.');$('diagnostics').hidden=true;$('diagnostics').open=false;
+  const thisRevision=++revision,previousJob=currentJob,preservePrevious=Boolean(previousJob&&(previousJob.editedHtmlUrl||appliedHtmlCache!==null));retainedReanalysis=preservePrevious?previousJob:null;controller?.abort();controller=new AbortController();const signal=controller.signal;selectableJobId=null;$('region-reselect-button').hidden=true;$('slide-size-report').hidden=true;$('slide-size-details').hidden=true;busy=true;jobActions();clearDownload();hideRegions();$('preview-area').hidden=true;$('quality-note').hidden=true;$('empty-preview').hidden=false;$('empty-preview').querySelector('p').textContent='입력을 분석하고 있습니다.';$('preview-image').removeAttribute('src');$('analyze-button').disabled=true;$('analyze-button').textContent='장표를 분석하고 있습니다…';status('analyzing','글꼴과 이미지를 읽고 실제 장표 배치를 확인하고 있습니다.');$('diagnostics').hidden=true;$('diagnostics').open=false;
   const noticeTimer=setTimeout(()=>{if(thisRevision===revision&&!signal.aborted&&$('duration-note').hidden){$('duration-note').textContent='장표를 분석하는 데 시간이 걸리고 있어요. 잠시만 기다려 주세요.';$('duration-note').hidden=false;}},20000);
   try{
-    rememberCleanup(previousJob);await cleanupOutstanding();
+    if(!preservePrevious)rememberCleanup(previousJob);await cleanupOutstanding();
     if(thisRevision!==revision||signal.aborted)return;
-    currentJob=null;
+    if(!preservePrevious)currentJob=null;
     const type=sourceType(file);if(!type)throw new Error('HTML 또는 PPTX 파일을 선택해 주세요.');
     const selection=selectedFileState(file);if(!selection.valid)throw new Error(selection.message);
-    let input;
+    let input,nextAppliedHtml=appliedHtmlCache;
     if(type==='pptx')input={sourceType:'pptx',pptxBase64:base64(await file.arrayBuffer()),fileName:file.name,pptxOptions:{fontPolicy:$('pptx-font-policy').value,allowPartial:$('pptx-allow-partial').checked}};
     else{
       const files=[...$('assets').files,...$('asset-folder').files];if(files.reduce((sum,f)=>sum+f.size,0)>64*1024*1024)throw new Error('자산의 전체 크기는 64MiB 이하여야 합니다.');
-      const html=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer());
+      let html;
+      if(previousJob?.editedHtmlUrl){const response=await fetch(previousJob.editedHtmlUrl,{signal});if(!response.ok)throw new Error('이전에 수정한 HTML을 받지 못했습니다.');html=await response.text();nextAppliedHtml=html;}
+      else html=nextAppliedHtml??new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer());
       if(thisRevision===revision&&!signal.aborted)durationNotice(embeddedPageCount(html));
       const assets=await Promise.all(files.map(async f=>({path:f.webkitRelativePath||f.name,mime:f.type,base64:base64(await f.arrayBuffer())})));
       const pagination=paginateDocument();
@@ -233,18 +349,23 @@ $('analyze-form').addEventListener('submit',async event=>{
     if(thisRevision!==revision||signal.aborted)return;
     const {data:job}=await postJob('/api/analyze',input,signal);
     if(thisRevision!==revision||signal.aborted){rememberCleanup(job);if(cleanupJobs.size||cleanupRequests.size)void cleanupOutstanding().catch(()=>{});return;}
-    if(!job.id)throw new Error(job.error??'분석 결과를 받지 못했습니다.');
+    if(!job.id)throw new Error([job.error??'분석 결과를 받지 못했습니다.',logNotice(job)].filter(Boolean).join(' '));
+    recordConversion('분석',(job.diagnostics??[]).some(d=>d.code==='SELECTION_REQUIRED')?'영역 선택 필요':job.status==='failed'?'중단':'완료',job);
+    if(preservePrevious&&(job.status==='failed'||(job.diagnostics??[]).some(d=>d.code==='SELECTION_REQUIRED'))){rememberCleanup(job);void cleanupOutstanding().catch(()=>{});throw new Error('새 설정으로 분석하지 못했습니다. 이전 편집 내용은 유지됩니다.');}
+    if(preservePrevious&&previousJob.id!==job.id)rememberCleanup(previousJob);
+    retainedReanalysis=null;settingsDirty=false;appliedHtmlCache=nextAppliedHtml;
     if(type==='html'&&input.pageMode!=='paginate'&&(job.diagnostics??[]).some(d=>d.code==='SELECTION_REQUIRED')){
       currentJob=job;jobActions();status('analyzing','장표로 사용할 수 있는 영역을 찾고 있습니다.');
       const removed=await apiPost(`/api/jobs/${job.id}`,undefined,signal,'DELETE');if(thisRevision!==revision||signal.aborted)return;
       if(!removed.ok&&removed.status!==404)throw new Error('이전 분석을 정리하지 못했습니다. 다시 시도해 주세요.');currentJob=null;
       const inspectionInput={html:input.html,assets:input.assets,fileName:input.fileName,slideSelector:input.slideSelector,sizePolicy:input.sizePolicy};
       const {response:inspected,data:candidateJob}=await postJob('/api/inspect',inspectionInput,signal);if(thisRevision!==revision||signal.aborted){rememberCleanup(candidateJob);if(cleanupJobs.size||cleanupRequests.size)void cleanupOutstanding().catch(()=>{});return;}
-      if(!inspected.ok||!candidateJob.id||!candidateJob.inspection)throw new Error(candidateJob.error??'장표 후보를 확인하지 못했습니다. 다시 분석해 주세요.');
-      showRegions(candidateJob);
+      if(!inspected.ok||!candidateJob.id||!candidateJob.inspection)throw new Error([candidateJob.error??'장표 후보를 확인하지 못했습니다. 다시 분석해 주세요.',logNotice(candidateJob)].filter(Boolean).join(' '));
+      recordConversion('영역 조사','완료',candidateJob);showRegions(candidateJob);
     }else showResult(job);
-  }catch(error){if(error.name!=='AbortError'&&thisRevision===revision){status('failed',error.message);$('empty-preview').querySelector('p').textContent='분석을 마치지 못했습니다. 위 안내를 확인한 뒤 다시 시도해 주세요.';}}
-  finally{clearTimeout(noticeTimer);if(thisRevision===revision){busy=false;jobActions();$('analyze-button').disabled=false;$('analyze-button').textContent='입력 다시 분석';}}
+    if(cleanupJobs.size||cleanupRequests.size)void cleanupOutstanding().catch(()=>{});
+  }catch(error){if(error.name!=='AbortError'&&thisRevision===revision){recordConversion('분석','실패',null,error.message);if(preservePrevious){retainedReanalysis=null;settingsDirty=true;showResult(previousJob);status('failed',`${error.message} 이전 편집 내용은 유지됩니다.`);}else{status('failed',error.message);$('empty-preview').querySelector('p').textContent='분석을 마치지 못했습니다. 위 안내를 확인한 뒤 다시 시도해 주세요.';}}}
+  finally{clearTimeout(noticeTimer);if(thisRevision===revision){busy=false;jobActions();syncDownloads();$('analyze-button').disabled=false;$('analyze-button').textContent='입력 다시 분석';}}
 });
 $('region-select-button').addEventListener('click',async()=>{
   const job=currentJob,choiceId=selectedChoiceId;if(!job?.inspection||!choiceId||busy)return;
@@ -258,35 +379,65 @@ $('region-select-button').addEventListener('click',async()=>{
     if(!response.ok&&result.id&&result.status==='failed'&&Array.isArray(result.diagnostics)){
       $('diagnostics').hidden=!result.diagnostics.length;
       renderDiagnostics({document,container:$('diagnostic-list'),summary:$('diagnostic-summary'),diagnostics:result.diagnostics});
-      status('selection-required','선택한 영역을 분석하지 못했습니다. 아래 진단을 확인하거나 다른 영역을 선택해 주세요.');return;
+      recordConversion('영역 선택','실패',result);status('selection-required',['선택한 영역을 분석하지 못했습니다. 아래 진단을 확인하거나 다른 영역을 선택해 주세요.',logNotice(result)].filter(Boolean).join(' '));return;
     }
-    if(!response.ok||!result.id)throw new Error(result.error??'영역을 다시 확인하지 못했습니다. 다시 분석해 주세요.');
-    selectableJobId=result.id;showResult(result);
-  }catch(error){if(error.name!=='AbortError'&&thisRevision===revision)status('selection-required',error.message);}
-  finally{if(thisRevision===revision){busy=false;jobActions();$('analyze-button').disabled=false;if(currentJob?.inspection)$('region-select-button').disabled=!selectedChoiceId;}}
+    if(!response.ok||!result.id)throw new Error([result.error??'영역을 다시 확인하지 못했습니다. 다시 분석해 주세요.',logNotice(result)].filter(Boolean).join(' '));
+    selectableJobId=result.id;recordConversion('영역 선택','완료',result);showResult(result);
+  }catch(error){if(error.name!=='AbortError'&&thisRevision===revision){recordConversion('영역 선택','실패',null,error.message);status('selection-required',error.message);}}
+  finally{if(thisRevision===revision){busy=false;jobActions();syncDownloads();$('analyze-button').disabled=false;if(currentJob?.inspection)$('region-select-button').disabled=!selectedChoiceId;}}
 });
 $('region-reselect-button').addEventListener('click',()=>{if(!busy)$('analyze-form').requestSubmit();});
 async function download(partial=false){
   const button=$(partial?'partial-download-button':'download-button');if(!currentJob||button.disabled)return;
-  const thisRevision=revision,jobId=currentJob.id;controller?.abort();controller=new AbortController();const signal=controller.signal;
+  const thisRevision=revision,jobId=currentJob.id,operationId=crypto.randomUUID();activeOperationId=operationId;controller?.abort();controller=new AbortController();const signal=controller.signal;
   busy=true;jobActions();
   const target=targetType(),label=targetLabel();
   $('download-button').disabled=true;$('partial-download-button').disabled=true;button.textContent=`${label} 파일을 만들고 있습니다…`;$('analyze-button').disabled=true;
   status('converting',target==='html'?'현재 내용과 배치를 HTML로 저장하고 있습니다.':'지원되는 글자·도형·표·차트를 PowerPoint 객체로 변환하고 있습니다.');
+  let exportResult=null;
+  const discardStaleDownload=()=>{
+    if(!settingsDirty)return false;
+    const message='설정이 바뀌어 이전 설정의 파일을 다운로드하지 않았습니다. 다시 분석해 주세요.';
+    recordConversion('변환','중단',exportResult,message);status('ready',message);return true;
+  };
   try{
-    const response=await apiPost('/api/export',{jobId,target,...(partial?{partial:true}:{})},signal);
-    const result=await response.json();if(thisRevision!==revision)return;
+    const response=await apiPost('/api/export',{jobId,target,operationId,...(partial?{partial:true}:{})},signal);
+    const result=await response.json();exportResult=result;if(thisRevision!==revision)return;
     if(result.id){showResult(result);$('download-button').disabled=true;}
-    if(!response.ok||result.exportStatus!=='generated')throw new Error(result.error??`${label} 파일을 만들지 못했습니다. 아래 진단을 확인해 주세요.`);
+    if(!response.ok||result.exportStatus!=='generated')throw new Error([result.error??`${label} 파일을 만들지 못했습니다. 아래 진단을 확인해 주세요.`,logNotice(result)].filter(Boolean).join(' '));
+    if(discardStaleDownload())return;
     const file=await fetch(result.downloadUrl,{signal});if(!file.ok)throw new Error(`${label} 파일을 받지 못했습니다. 다시 다운로드해 주세요.`);
     const blob=await file.blob();if(thisRevision!==revision)return;
+    if(discardStaleDownload())return;
     const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=result.downloadFileName;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
-    status('generated',`${result.downloadSlideCount??result.slideCount}장 ${label} 파일을 만들었습니다.${partial?' 오류가 있는 장표는 포함되지 않았습니다.':''} 브라우저의 다운로드 목록에서 파일을 확인하세요. 화면 품질 검증은 진행 중입니다.`);
-  }catch(error){if(error.name!=='AbortError'&&thisRevision===revision)status('failed',error.message);}
-  finally{if(thisRevision===revision){busy=false;jobActions();$('download-button').disabled=!currentJob?.exportAvailable;$('download-button').textContent=downloadLabel();$('partial-download-button').disabled=!currentJob?.partialExportAvailable;if(currentJob?.partialExportAvailable)$('partial-download-button').textContent=`변환 가능한 ${currentJob.partialSlideCount}장만 받기`;$('analyze-button').disabled=false;}}
+    recordConversion('변환',partial?'일부 완료':'완료',result);
+    status('generated',[`${result.downloadSlideCount??result.slideCount}장 ${label} 파일을 만들었습니다.${partial?' 오류가 있는 장표는 포함되지 않았습니다.':''} 브라우저의 다운로드 목록에서 파일을 확인하세요. 화면 품질 검증은 진행 중입니다.`,logNotice(result)].filter(Boolean).join(' '));
+  }catch(error){if(error.name!=='AbortError'&&thisRevision===revision){recordConversion('변환','실패',exportResult,error.message);status('failed',error.message);}}
+  finally{if(activeOperationId===operationId)activeOperationId=null;if(thisRevision===revision){busy=false;jobActions();syncDownloads();$('download-button').textContent=downloadLabel();if(currentJob?.partialExportAvailable)$('partial-download-button').textContent=`변환 가능한 ${currentJob.partialSlideCount}장만 받기`;$('analyze-button').disabled=false;}}
 }
 $('download-button').addEventListener('click',()=>download(false));
 $('partial-download-button').addEventListener('click',()=>download(true));
+async function cancelCurrentJob(){
+  if(!activeOperationId&&retainedReanalysis){await cancelRetainedReanalysis('다시 분석을 취소했습니다. 이전 편집 내용과 작업은 유지됩니다.');return;}
+  if(!activeOperationId){await removeCurrentJob();return;}
+  const thisRevision=revision,job=currentJob,request=controller,chartRequest=chartController,selected=chartEditorIndex,operationId=activeOperationId;
+  let settledRevision=thisRevision;
+  $('cancel-button').disabled=true;$('delete-button').disabled=true;$('analyze-button').disabled=true;status('cancelling','처리를 중단하고 있습니다.');
+  try{
+    let result=null;
+    if(job&&operationId){const response=await apiPost(`/api/jobs/${job.id}/cancel`,{operationId});const data=await response.json();if(!response.ok)throw new Error(data.error??'작업 중단을 확인하지 못했습니다. 다시 시도해 주세요.');result=data;}
+    if(thisRevision!==revision)return;
+    settledRevision=++revision;request?.abort();chartRequest?.abort();
+    busy=false;if(activeOperationId===operationId)activeOperationId=null;
+    if(result?.id){
+      chartEditorJobId=null;showResult(result);
+      if(selected!==null&&[...$('chart-exact-select').options].some(option=>Number(option.value)===selected)&&Number($('chart-exact-select').value)!==selected){$('chart-exact-select').value=String(selected);mountSelectedChart();}
+      $('chart-exact-select').disabled=false;recordConversion('작업','취소',result,'이전에 적용한 내용은 유지했습니다.');
+      status('cancelled',['처리를 중단했습니다. 이전에 적용한 내용과 작업은 유지됩니다.',logNotice(result)].filter(Boolean).join(' '));
+    }else{currentJob=null;clearChartEditor();status('cancelled','취소 요청을 보냈습니다. 서버에서 진행 중인 작업을 정리합니다.');}
+  }catch(error){if(thisRevision===revision&&activeOperationId===operationId)status('failed',`${error.message} 진행 중인 결과를 계속 확인합니다.`);}
+  finally{if(settledRevision===revision){jobActions();syncDownloads();if(!busy){$('analyze-button').disabled=!selectedFileState($('html-file').files[0]).valid;$('analyze-button').textContent='입력 다시 분석';}}}
+}
 async function removeCurrentJob(){
   const thisRevision=++revision,job=currentJob,request=controller;busy=false;
   $('cancel-button').disabled=true;$('delete-button').disabled=true;$('analyze-button').disabled=true;clearDownload();status('cancelling','처리를 중단하고 서버에 보관된 작업을 정리하고 있습니다.');
@@ -295,10 +446,11 @@ async function removeCurrentJob(){
     // Keep the request open until DELETE confirms that the worker has stopped.
     rememberCleanup(job);if(hadJobs)deleted=await cleanupOutstanding();
     request?.abort();if(thisRevision!==revision)return;
-    currentJob=null;selectableJobId=null;$('region-reselect-button').hidden=true;$('slide-size-report').hidden=true;$('slide-size-details').hidden=true;showPagination();hideRegions();$('preview-area').hidden=true;$('quality-note').hidden=true;$('empty-preview').hidden=false;$('empty-preview').querySelector('p').textContent='입력을 분석하고 있습니다.';$('preview-image').removeAttribute('src');$('diagnostics').hidden=true;$('diagnostic-list').replaceChildren();
+    currentJob=null;retainedReanalysis=null;settingsDirty=false;appliedHtmlCache=null;uncertainChartJobId=null;clearChartEditor();selectableJobId=null;$('region-reselect-button').hidden=true;$('slide-size-report').hidden=true;$('slide-size-details').hidden=true;showPagination();hideRegions();$('preview-area').hidden=true;$('quality-note').hidden=true;$('empty-preview').hidden=false;$('empty-preview').querySelector('p').textContent='입력을 분석하고 있습니다.';$('preview-image').removeAttribute('src');$('diagnostics').hidden=true;$('diagnostic-list').replaceChildren();
+    syncDownloads();
     status(deleted?'deleted':'cancelled',deleted?'서버의 작업과 결과를 삭제했습니다. 이미 다운로드한 파일은 남아 있습니다.':hadJobs?'작업을 찾을 수 없습니다. 이미 만료되었거나 정리 중일 수 있습니다.':'취소 요청을 보냈습니다. 서버에서 진행 중인 작업을 정리합니다.');
   }catch(error){if(thisRevision===revision)status('failed',error.message);}
   finally{if(thisRevision===revision){jobActions();$('analyze-button').disabled=!selectedFileState($('html-file').files[0]).valid;$('analyze-button').textContent='입력 다시 분석';}}
 }
-$('cancel-button').addEventListener('click',removeCurrentJob);
+$('cancel-button').addEventListener('click',cancelCurrentJob);
 $('delete-button').addEventListener('click',removeCurrentJob);

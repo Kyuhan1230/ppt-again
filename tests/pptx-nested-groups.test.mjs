@@ -44,7 +44,7 @@ test('excessively nested groups are bounded and reported instead of recursing in
   assert.ok(result.diagnostics.some(d=>d.code==='PPTX_OBJECT_PLACEHOLDER'&&d.message.includes('중첩 깊이')));
 });
 
-test('partial conversion preserves scaled group geometry and reports style approximation',async()=>{
+test('normal and partial conversion preserve scaled group geometry and report style approximation',async()=>{
   const ppt=new PptxGenJS(),slide=ppt.addSlide();
   slide.background={color:'FFFFFF'};
   slide.addShape(ppt.ShapeType.rect,{x:1,y:1,w:1,h:1,fill:{color:'123456'},line:{transparency:100},objectName:'scaled-child'});
@@ -53,7 +53,8 @@ test('partial conversion preserves scaled group geometry and reports style appro
   const group=`<p:grpSp><p:nvGrpSpPr><p:cNvPr id="900" name="scaled-group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="2743200" y="1828800"/><a:ext cx="1828800" cy="914400"/><a:chOff x="914400" y="914400"/><a:chExt cx="914400" cy="914400"/></a:xfrm></p:grpSpPr>${shape}</p:grpSp>`;
   parts['ppt/slides/slide1.xml']=strToU8(xml.replace(shape,group));
   const bytes=zipSync(parts);
-  assert.equal((await readPptx(bytes)).status,'failed','strict mode must continue to reject approximated groups');
+  const strict=await readPptx(bytes);assert.equal(strict.status,'parsed',JSON.stringify(strict.diagnostics));
+  assert.ok(strict.diagnostics.some(d=>d.code==='PPTX_GROUP_SCALE_APPROXIMATED'&&d.severity==='warning'));
   const result=await readPptx(bytes,{allowPartial:true});
   assert.equal(result.status,'parsed',JSON.stringify(result.diagnostics));
   const child=result.model.slides[0].nodes.find(n=>n.id==='scaled-child');

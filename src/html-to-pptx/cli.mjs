@@ -7,11 +7,15 @@ import {runConversion} from './job-runner.mjs';
 import {publicDiagnostic} from './public-diagnostics.mjs';
 import {publicPaginationReport} from './pagination-report.mjs';
 import {assetPath} from './assets.mjs';
-import {writeErrorLog} from './error-log.mjs';
+import {writeErrorLog,writeConversionLog} from './error-log.mjs';
+import {isPartialSlideError} from './partial-policy.mjs';
+import {HTML_INPUT_MAX_BYTES} from './input-limits.mjs';
 
 const MiB=1024*1024;
 const logContext={operation:'cli',jobId:randomUUID()};
-const help=`Usage: ppt-again convert <input.html|input.pptx> --output <output.pptx|output.html> [--selector <css>] [--assets <directory>] [--viewport <width>x<height>] [--slide-size auto|16:9|4:3|WIDTHxHEIGHT] [--margin-color '#RRGGBB'] [--inspection <file> --region <id> | --scope document --page-mode single|paginate] [--json] [--font-policy original|malgun-gothic|pretendard] [--allow-partial]\n       PPT 크기 직접 지정 단위: 인치 (각 변 1~56). 기본: 원본 PPT 크기, 없으면 첫 장 크기. 비율 유지, 가운데 정렬, 흰색 여백.\n       문서 전체를 여러 장으로 나누려면 --scope document --page-mode paginate를 지정하세요. 크기 기본값은 16:9입니다.\n       ppt-again inspect <input.html> [--assets <directory>] [--viewport <width>x<height>] [--output <file>] [--json]\n       ppt-again --help | --version`;
+const conversionStarted=Date.now();
+let requestedCommand;
+const help=`Usage: ppt-again convert <input.html|input.pptx> --output <output.pptx|output.html> [--selector <css>] [--assets <directory>] [--viewport <width>x<height>] [--slide-size auto|16:9|4:3|WIDTHxHEIGHT] [--margin-color '#RRGGBB'] [--inspection <file> --region <id> | --scope document --page-mode single|paginate] [--partial] [--json] [--font-policy original|malgun-gothic|pretendard] [--allow-partial]\n       PPT 크기 직접 지정 단위: 인치 (각 변 1~56). 기본: 원본 PPT 크기, 없으면 첫 장 크기. 비율 유지, 가운데 정렬, 흰색 여백.\n       문서 전체를 여러 장으로 나누려면 --scope document --page-mode paginate를 지정하세요. 크기 기본값은 16:9입니다.\n       ppt-again inspect <input.html> [--assets <directory>] [--viewport <width>x<height>] [--output <file>] [--json]\n       ppt-again chart-inspect <input.html> [--chart <number>] [--assets <directory>] [--json]\n       ppt-again chart-edit <input.html> --chart <number> --edits <file.json> --output <output.html> [--assets <directory>] [--json]\n       ppt-again --help | --version`;
 const fail=(code,message,exit=1)=>Object.assign(new Error(message),{code,exit});
 async function readFileLimited(file,max){
   const handle=await fs.open(file,'r');
@@ -84,36 +88,41 @@ function candidatesText(inspection){
  return `장표 후보 ${rows.length}개\n${rows.join('\n')}${inspection.uncertainties?.length?'\n확인 한계: '+inspection.uncertainties.map(item=>uncertainty[item]??item).join(', '):''}`;
 }
 async function main(){
- let values,positionals;try{({values,positionals}=parseArgs({allowPositionals:true,options:{output:{type:'string'},selector:{type:'string'},assets:{type:'string'},json:{type:'boolean'},help:{type:'boolean'},version:{type:'boolean'},'font-policy':{type:'string'},'allow-partial':{type:'boolean'},viewport:{type:'string'},inspection:{type:'string'},region:{type:'string'},scope:{type:'string'},'page-mode':{type:'string'},'slide-size':{type:'string'},'margin-color':{type:'string'}}}));}catch{throw fail('USAGE',help,2);}
+ let values,positionals;try{({values,positionals}=parseArgs({allowPositionals:true,options:{output:{type:'string'},selector:{type:'string'},assets:{type:'string'},json:{type:'boolean'},help:{type:'boolean'},version:{type:'boolean'},'font-policy':{type:'string'},'allow-partial':{type:'boolean'},partial:{type:'boolean'},viewport:{type:'string'},inspection:{type:'string'},region:{type:'string'},scope:{type:'string'},'page-mode':{type:'string'},'slide-size':{type:'string'},'margin-color':{type:'string'},chart:{type:'string'},edits:{type:'string'}}}));}catch{throw fail('USAGE',help,2);}
+ requestedCommand=positionals[0];
  if(values.help&&positionals.length===0){console.log(help);return;}
  if(values.version&&positionals.length===0){const pkg=JSON.parse(await fs.readFile(new URL('../../package.json',import.meta.url),'utf8'));console.log(pkg.version);return;}
- if(positionals.length!==2||!['convert','inspect'].includes(positionals[0])||values.help||values.version)throw fail('USAGE',help,2);
+ if(positionals.length!==2||!['convert','inspect','chart-inspect','chart-edit'].includes(positionals[0])||values.help||values.version)throw fail('USAGE',help,2);
  const command=positionals[0],inputPath=positionals[1],output=values.output,ext=path.extname(inputPath).toLowerCase(),outExt=output?path.extname(output).toLowerCase():null;
- const sourceType=ext==='.pptx'?'pptx':ext==='.html'||ext==='.htm'?'html':null,targetType=sourceType==='html'?'pptx':'html';
- const viewport=parseViewport(values.viewport);
- if(!sourceType||command==='inspect'&&sourceType!=='html'||command==='convert'&&!output)throw fail('USAGE',help,2);
- if(command==='inspect'&&(values.selector!==undefined||values.inspection!==undefined||values.region!==undefined||values.scope!==undefined||values['page-mode']!==undefined||values['font-policy']!==undefined||values['allow-partial']!==undefined||values['slide-size']!==undefined||values['margin-color']!==undefined))throw fail('USAGE',help,2);
+ const sourceType=ext==='.pptx'?'pptx':ext==='.html'||ext==='.htm'?'html':null,chartCommand=command.startsWith('chart-'),targetType=chartCommand?'html':sourceType==='html'?'pptx':'html';
+ const viewport=parseViewport(values.viewport),pageMode=values['page-mode'],paginating=pageMode==='paginate';
+ Object.assign(logContext,{sourceType,targetType,phase:command==='chart-edit'?'edit':'analyze'});
+ if(!sourceType||command!=='convert'&&sourceType!=='html'||(command==='convert'||command==='chart-edit')&&!output)throw fail('USAGE',help,2);
+ if(command==='convert'&&outExt!==`.${targetType}`||command==='chart-edit'&&!['.html','.htm'].includes(outExt)||chartCommand&&command!=='chart-edit'&&output)throw fail('USAGE',help,2);
+ if(command==='inspect'&&(values.selector!==undefined||values.inspection!==undefined||values.region!==undefined||values.scope!==undefined||pageMode!==undefined||values['font-policy']!==undefined||values['allow-partial']!==undefined||values.partial!==undefined||values['slide-size']!==undefined||values['margin-color']!==undefined||values.chart!==undefined||values.edits!==undefined))throw fail('USAGE',help,2);
+ if(chartCommand&&(values.inspection!==undefined||values.region!==undefined||values.scope!==undefined||pageMode!==undefined||values['font-policy']!==undefined||values['allow-partial']!==undefined||values.partial!==undefined||values['slide-size']!==undefined||values['margin-color']!==undefined||command==='chart-inspect'&&values.edits!==undefined||command==='chart-edit'&&(values.chart===undefined||values.edits===undefined)))throw fail('USAGE',help,2);
+ if(!chartCommand&&(values.chart!==undefined||values.edits!==undefined))throw fail('USAGE',help,2);
+ if(values.chart!==undefined&&(!/^[1-9]\d{0,5}$/.test(values.chart)||!Number.isSafeInteger(Number(values.chart))))throw fail('USAGE',help,2);
  if((values.inspection===undefined)!==(values.region===undefined)||values.region!==undefined&&!values.region.trim())throw fail('USAGE',help,2);
- const pageMode=values['page-mode'],paginating=pageMode==='paginate';
  if((values.scope===undefined)!==(pageMode===undefined)||values.scope!==undefined&&(values.scope!=='document'||!['single','paginate'].includes(pageMode)))throw fail('USAGE',help,2);
  if([values.selector!==undefined,values.inspection!==undefined,values.scope!==undefined].filter(Boolean).length>1)throw fail('USAGE',help,2);
  if(sourceType==='html'&&(values['font-policy']!==undefined||values['allow-partial']!==undefined)||values['font-policy']!==undefined&&!['original','malgun-gothic','pretendard'].includes(values['font-policy']))throw fail('USAGE',help,2);
- if(command==='convert'&&outExt!==`.${targetType}`||(sourceType==='pptx'&&(values.selector!==undefined||values.assets!==undefined||viewport||values.inspection!==undefined||values.scope!==undefined||values['slide-size']!==undefined||values['margin-color']!==undefined))||values.selector!==undefined&&!values.selector.trim())throw fail('USAGE',help,2);
+ if(sourceType==='pptx'&&(values.selector!==undefined||values.assets!==undefined||viewport||values.inspection!==undefined||values.scope!==undefined||values['slide-size']!==undefined||values['margin-color']!==undefined||values.partial!==undefined)||values.selector!==undefined&&!values.selector.trim()||values.partial&&paginating)throw fail('USAGE',help,2);
  const sizePolicy=sourceType==='html'&&command==='convert'?parseSizePolicy(values['slide-size'],values['margin-color']):undefined;
  if(output)await refuseOverwrite(output);
- let bytes;try{bytes=await readFileLimited(inputPath,(sourceType==='html'?16:64)*MiB);}catch(e){if(e.code==='ENOENT')throw fail('USAGE','입력 파일을 찾을 수 없습니다.',2);throw e;}
- const input=sourceType==='html'?{html:bytes.toString('utf8'),assets:values.assets?await readAssets(values.assets):[],slideSelector:values.selector??null,allowTableOverlay:true,...(viewport?{viewport}:{}),...(sizePolicy?{sizePolicy}:{}),...(paginating?{pageMode}:{})}:{bytes,options:{fontPolicy:values['font-policy']??'original',allowPartial:values['allow-partial']??false}};
+ let bytes;try{bytes=await readFileLimited(inputPath,sourceType==='html'?HTML_INPUT_MAX_BYTES:64*MiB);}catch(e){if(e.code==='ENOENT')throw fail('USAGE','입력 파일을 찾을 수 없습니다.',2);throw e;}
+ logContext.inputBytes=bytes.byteLength;
+ const input=sourceType==='html'?{html:bytes.toString('utf8'),assets:values.assets?await readAssets(values.assets):[],slideSelector:values.selector??null,allowTableOverlay:true,capturePreview:false,...(viewport?{viewport}:{}),...(sizePolicy?{sizePolicy}:{}),...(paginating?{pageMode}:{})}:{bytes,options:{fontPolicy:values['font-policy']??'original',allowPartial:values['allow-partial']??false}};
  const controller=new AbortController(),abort=()=>controller.abort();process.on('SIGINT',abort);process.on('SIGTERM',abort);
  try{
-  Object.assign(logContext,{operation:sourceType==='html'?'analyze-html':'analyze-pptx',sourceType,targetType,inputBytes:bytes.byteLength});
   const inspect=async()=>{logContext.operation='inspect-html';const result=await runConversion({operation:'inspect-html',input,signal:controller.signal});logContext.resourceUsage=result.resourceUsage;return result.inspection;};
   if(command==='inspect'){
-   const inspection=await inspect();if(output)await writeNew(output,JSON.stringify(inspection,null,2)+'\n');
+   const inspection=await inspect();if(controller.signal.aborted)throw fail('JOB_CANCELLED','작업이 취소됐습니다.');if(output)await writeNew(output,JSON.stringify(inspection,null,2)+'\n');
    console.log(values.json?JSON.stringify(inspection):candidatesText(inspection));return;
   }
   let selection;
   if(values.inspection!==undefined){
-   let saved;try{saved=JSON.parse((await readFileLimited(values.inspection,16*MiB)).toString('utf8'));}catch(e){if(e.code==='INPUT_LIMIT')throw e;throw fail('INPUT_INVALID','후보 조사 파일을 읽을 수 없습니다.');}
+   let saved;try{saved=JSON.parse((await readFileLimited(values.inspection,HTML_INPUT_MAX_BYTES)).toString('utf8'));}catch(e){if(e.code==='INPUT_LIMIT')throw e;throw fail('INPUT_INVALID','후보 조사 파일을 읽을 수 없습니다.');}
    if(typeof saved?.snapshotId!=='string'||saved.snapshotId.length>128||!values.region||values.region.length>128)throw fail('INPUT_INVALID','후보 조사 파일을 확인해 주세요.');
    selection={snapshotId:saved.snapshotId,choiceId:values.region};
   }else if(values.scope==='document'&&pageMode==='single'){
@@ -122,41 +131,72 @@ async function main(){
    selection={snapshotId:inspection.snapshotId,choiceId:choice.id};
   }
   logContext.operation=selection?'analyze-html-selection':sourceType==='html'?'analyze-html':'analyze-pptx';
-  const {measured,resourceUsage}=await runConversion({operation:logContext.operation,input:selection?{...input,...selection}:input,signal:controller.signal});
-  logContext.resourceUsage=resourceUsage;
+  const analyzed=await runConversion({operation:logContext.operation,input:selection?{...input,...selection}:input,signal:controller.signal}),measured=analyzed.measured;
+  logContext.resourceUsage=analyzed.resourceUsage;
   let diagnostics=measured.diagnostics??[];
-  if(diagnostics.some(d=>d.severity==='error')){
-   const code=diagnostics.find(d=>d.severity==='error').code;
-   const inspection=code==='SELECTION_REQUIRED'&&sourceType==='html'&&!paginating?await inspect():undefined;
-   throw Object.assign(fail(code,code==='SELECTION_REQUIRED'?'장표 후보를 확인하고 범위를 선택해 주세요.':'변환할 수 없는 내용이 있습니다.'),{diagnostics,slides:measured.model?.slides,inspection});
+  Object.assign(logContext,{diagnostics,slides:measured.model?.slides,slideCount:measured.model?.slides?.length??0});
+  const errors=diagnostics.filter(d=>d.severity==='error'),slides=measured.model?.slides??[];
+  let partial=null;
+  if(command==='convert'&&sourceType==='html'&&values.partial&&errors.length){
+   const ids=new Set(slides.map(s=>s.id));
+   if(ids.size===slides.length&&errors.every(d=>isPartialSlideError(d,ids))){
+    const blocked=new Set(errors.map(d=>d.slideId)),included=slides.filter(s=>!blocked.has(s.id));
+    if(included.length&&included.length<slides.length)partial={included,excludedSlideNumbers:slides.flatMap((s,i)=>blocked.has(s.id)?[i+1]:[])};
+   }
   }
-  const previewFailures=diagnostics.filter(item=>item.code==='PPTX_PREVIEW_UNAVAILABLE');
-  if(previewFailures.length)await writeErrorLog({...logContext,operation:'preview-pptx',diagnostics:previewFailures,slides:measured.model?.slides});
-  const {previews,...data}=measured;
-  const pagination=paginating?publicPaginationReport(data.pagination,data.model?.slides.length??0):null;
+  if(errors.length&&!partial){
+   const code=errors[0].code,inspection=code==='SELECTION_REQUIRED'&&sourceType==='html'&&!paginating&&!chartCommand?await inspect():undefined;
+   throw Object.assign(fail(code,code==='SELECTION_REQUIRED'?'장표 후보를 확인하고 범위를 선택해 주세요.':'변환할 수 없는 내용이 있습니다.'),{diagnostics,slides,inspection});
+  }
+  if(chartCommand){
+   const charts=[];for(const [index,slide] of slides.entries()){let number=0;for(const node of slide.nodes)if(node.kind==='image'&&node.content?.preservedNative?.kind==='chart')charts.push({slide,node,public:{index:charts.length+1,slideNumber:index+1,number:++number}});}
+   const selected=values.chart===undefined?null:charts[Number(values.chart)-1];
+   if(values.chart!==undefined&&!selected)throw fail('INPUT_INVALID','선택한 차트를 확인할 수 없습니다.');
+   if(command==='chart-inspect'){
+    const report={charts:charts.map(item=>item.public)};
+    if(selected){logContext.operation='inspect-chart';const result=await runConversion({operation:'inspect-chart',input:{html:input.html,slideId:selected.slide.id,nodeId:selected.node.id},signal:controller.signal});logContext.resourceUsage=result.resourceUsage;report.view=result.view;report.chart=selected.public;}
+    if(controller.signal.aborted)throw fail('JOB_CANCELLED','작업이 취소됐습니다.');
+    console.log(values.json?JSON.stringify(report):JSON.stringify(report,null,2));return;
+   }
+   let edit;try{edit=JSON.parse((await readFileLimited(values.edits,2*MiB)).toString('utf8'));}catch(e){if(e.code==='INPUT_LIMIT')throw e;throw fail('INPUT_INVALID','차트 수정 파일을 읽을 수 없습니다.');}
+   if(!edit||typeof edit!=='object'||Array.isArray(edit)||Object.keys(edit).some(key=>!['expectedFingerprint','edits'].includes(key))||typeof edit.expectedFingerprint!=='string'||!Array.isArray(edit.edits))throw fail('INPUT_INVALID','차트 수정 내용을 확인해 주세요.');
+   const {slide,node}=selected,geometry={slideWidthCssPx:slide.widthCssPx,slideHeightCssPx:slide.heightCssPx,boxCssPx:node.boxCssPx,pptxSizeEmu:measured.model.pptxSizeEmu,backgroundColor:slide.background?.color??'#fff'};
+   logContext.operation='edit-chart';const result=await runConversion({operation:'edit-chart',input:{html:input.html,slideId:slide.id,nodeId:node.id,expectedFingerprint:edit.expectedFingerprint,edits:edit.edits,geometry},signal:controller.signal});logContext.resourceUsage=result.resourceUsage;
+   if(result.changedCells){const checked=await runConversion({operation:'analyze-html',input:{...input,html:result.html},signal:controller.signal});logContext.resourceUsage=checked.resourceUsage;if(checked.measured.diagnostics.some(d=>d.severity==='error'))throw Object.assign(fail('INPUT_INVALID','차트 변경 후 장표를 다시 분석할 수 없습니다.'),{diagnostics:checked.measured.diagnostics,slides:checked.measured.model?.slides});}
+   if(controller.signal.aborted)throw fail('JOB_CANCELLED','작업이 취소됐습니다.');await writeNew(output,result.html);
+   const logSaved=await writeConversionLog({...logContext,outcome:'generated',elapsedMs:Date.now()-conversionStarted,outputBytes:result.htmlBytes});
+   const report={status:'generated',output,chart:selected.public,changedCells:result.changedCells,changedPoints:result.changedPoints,logId:logContext.jobId,logSaved};
+   console.log(values.json?JSON.stringify(report):`수정한 HTML 저장: ${output} · 수정한 셀 ${result.changedCells}개\n${logSaved?`변환 기록: .local/logs (작업 ${logContext.jobId})`:'변환 기록을 저장하지 못했습니다.'}`);return;
+  }
+  const previewFailures=diagnostics.filter(item=>item.code==='PPTX_PREVIEW_UNAVAILABLE'&&item.reasonKey!=='PPTX_PREVIEW_SKIPPED_SIZE');
+  if(previewFailures.length)await writeErrorLog({...logContext,operation:'preview-pptx',diagnostics:previewFailures,slides});
+  const {previews,...whole}=measured,ids=partial?new Set(partial.included.map(s=>s.id)):null;
+  const data=partial?{...whole,model:{...whole.model,slides:partial.included},measurements:whole.measurements.filter(m=>ids.has(m.slideId)),diagnostics:whole.diagnostics.filter(d=>d.severity!=='error'&&(!d.slideId||ids.has(d.slideId))),...(whole.sizePolicy?{sizePolicy:{...whole.sizePolicy,slides:(whole.sizePolicy.slides??[]).filter(s=>ids.has(s.slideId))}}:{})}:whole;
+  const pagination=paginating?publicPaginationReport(whole.pagination,slides.length):null;
   if(paginating&&!pagination)throw fail('PAGINATION_INVALID','분할한 문서 범위를 확인할 수 없습니다.');
-  logContext.operation=targetType==='pptx'?'export-pptx':'export-html';
-  logContext.resourceUsage=undefined;
-  const result=await runConversion({operation:logContext.operation,input:targetType==='pptx'?data:data.model,signal:controller.signal});
-  logContext.resourceUsage=result.resourceUsage;
-  diagnostics=[...new Map([...diagnostics,...(result.diagnostics??[])].map(d=>[JSON.stringify(d),d])).values()];
-  if(result.status!=='generated'||diagnostics.some(d=>d.severity==='error'))throw Object.assign(fail(diagnostics.find(d=>d.severity==='error')?.code??'EXPORT_FAILED','변환 파일을 만들지 못했습니다.'),{diagnostics,slides:data.model?.slides});
+  logContext.operation=targetType==='pptx'?'export-pptx':'export-html';logContext.phase='export';logContext.resourceUsage=undefined;logContext.partial=Boolean(partial);
+  const result=await runConversion({operation:logContext.operation,input:targetType==='pptx'?data:data.model,signal:controller.signal});logContext.resourceUsage=result.resourceUsage;
+  const exportErrors=(result.diagnostics??[]).filter(d=>d.severity==='error');
+  diagnostics=[...new Map([...diagnostics,...(result.diagnostics??[])].map(d=>[JSON.stringify(d),d])).values()];logContext.diagnostics=diagnostics;
+  if(result.status!=='generated'||exportErrors.length)throw Object.assign(fail(exportErrors[0]?.code??'EXPORT_FAILED','변환 파일을 만들지 못했습니다.'),{diagnostics,slides});
   if(controller.signal.aborted)throw fail('JOB_CANCELLED','변환이 취소됐습니다.');
-  logContext.operation='cli';
-  await writeNew(output,targetType==='pptx'?result.pptxBytes:result.html);
+  logContext.operation='cli';logContext.phase='save';await writeNew(output,targetType==='pptx'?result.pptxBytes:result.html);
+  const outputBytes=targetType==='pptx'?result.pptxBytes.byteLength:Buffer.byteLength(result.html),logSaved=await writeConversionLog({...logContext,outcome:'generated',elapsedMs:Date.now()-conversionStarted,outputBytes});
   const policy=data.sizePolicy?{...data.sizePolicy,slides:(data.sizePolicy.slides??[]).map((s,i)=>({...s,slideId:`slide-${i+1}`}))}:undefined;
-  const report={status:'generated',output,sourceType,targetType,...(policy?{sizePolicy:policy}:{}),...(pagination?{pagination}:{}),diagnostics:diagnostics.map(d=>publicDiagnostic(d,data.model?.slides))};
-  const sizeSource=pagination?.sizeSource==='default-16:9'?'문서 분할 기본 크기 16:9':({original:'원본 PPT', 'first-slide':'첫 장',custom:'직접 지정'})[policy?.source];
+  const report={status:'generated',output,sourceType,targetType,logId:logContext.jobId,logSaved,...(policy?{sizePolicy:policy}:{}),...(pagination?{pagination}:{}),...(partial?{partial:true,downloadSlideCount:partial.included.length,excludedSlideNumbers:partial.excludedSlideNumbers}:{}),diagnostics:diagnostics.map(d=>publicDiagnostic(d,slides))};
+  const sizeSource=pagination?.sizeSource==='default-16:9'?'문서 분할 기본 크기 16:9':({original:'원본 PPT','first-slide':'첫 장',custom:'직접 지정'})[policy?.source];
   const sizeText=policy?`\nPPT 크기 ${(policy.targetWidthEmu/914400).toFixed(2)} × ${(policy.targetHeightEmu/914400).toFixed(2)}인치 (${sizeSource}) · 비율 유지 · 가운데 배치 · 여백 ${policy.marginColor}${policy.originalAspectMismatch?' · 원본 PPT 크기 정보와 장표 비율이 다름':''}`+(policy.slides??[]).map((s,i)=>`\n${i+1}번: PPT 물리 크기 ${Math.round(s.physicalScale*100)}% (CSS 96dpi 기준), 좌우 여백 각 ${(s.offsetXEmu/914400).toFixed(2)}인치, 위아래 여백 각 ${(s.offsetYEmu/914400).toFixed(2)}인치`).join(''):'';
-  console.log(values.json?JSON.stringify(report):`변환 완료: ${output}${sizeText}${pagination?paginationText(pagination):''}${report.diagnostics.length?'\n'+report.diagnostics.map(d=>d.message).join('\n'):''}`);
+  console.log(values.json?JSON.stringify(report):`변환 완료: ${output}${partial?`\n${partial.included.length}장 저장 · 제외한 장표: ${partial.excludedSlideNumbers.join(', ')}`:''}${sizeText}${pagination?paginationText(pagination):''}${report.diagnostics.length?'\n'+report.diagnostics.map(d=>d.message).join('\n'):''}\n${logSaved?`변환 기록: .local/logs (작업 ${logContext.jobId})`:'변환 기록을 저장하지 못했습니다.'}`);
  }finally{process.off('SIGINT',abort);process.off('SIGTERM',abort);}
 }
 main().catch(async e=>{
   const exitCode=e.exit??1;
   await writeErrorLog({...logContext,cliExitCode:exitCode,error:e,diagnostics:e.diagnostics,slides:e.slides,resourceUsage:e.resourceUsage??logContext.resourceUsage});
-  const message={STALE_INSPECTION:'입력 또는 화면이 달라졌거나 이전 선택을 확인할 수 없습니다. 후보를 다시 조사해 주세요.',REGION_UNSUPPORTED:'선택한 범위는 아직 변환할 수 없습니다.',UNSUPPORTED_SCOPE:'이 문서 범위는 아직 변환할 수 없습니다.',SELECTION_REQUIRED:'장표 후보를 확인하고 범위를 선택해 주세요.'}[e.code];
-  const report={status:'failed',output:null,code:e.code??'IO_ERROR',...(message?{message}:{}),diagnostics:(e.diagnostics??[]).map(d=>publicDiagnostic(d,e.slides)),...(e.inspection?{inspection:e.inspection}:{})};
+  const recordOperation=['convert','chart-edit'].includes(requestedCommand??process.argv[2]);
+  const logSaved=recordOperation&&await writeConversionLog({...logContext,cliExitCode:exitCode,outcome:e.code==='JOB_CANCELLED'?'cancelled':'failed',elapsedMs:Date.now()-conversionStarted,error:e,diagnostics:e.diagnostics??logContext.diagnostics,slides:e.slides??logContext.slides});
+  const messages={STALE_INSPECTION:'입력 또는 화면이 달라졌거나 이전 선택을 확인할 수 없습니다. 후보를 다시 조사해 주세요.',REGION_UNSUPPORTED:'선택한 범위는 아직 변환할 수 없습니다.',UNSUPPORTED_SCOPE:'이 문서 범위는 아직 변환할 수 없습니다.',SELECTION_REQUIRED:'장표 후보를 확인하고 범위를 선택해 주세요.',CHART_EDIT_CONFLICT:'차트가 바뀌었습니다. 숫자 원문을 다시 조사해 주세요.',PRESERVED_PREVIEW_CHANGED:'차트 미리보기가 변경되어 수정할 수 없습니다.',POWERPOINT_UNAVAILABLE:'PowerPoint를 사용할 수 없어 차트 미리보기를 만들지 못했습니다.',POWERPOINT_BUSY:'다른 PowerPoint 작업을 저장하고 닫은 뒤 다시 시도해 주세요.',POWERPOINT_TIMEOUT:'차트 미리보기를 만드는 시간이 초과됐습니다.'};
+  const message=messages[e.code],report={status:'failed',output:null,code:e.code??'IO_ERROR',...(message?{message}:{}),logId:logContext.jobId,logSaved,diagnostics:(e.diagnostics??[]).map(d=>publicDiagnostic(d,e.slides)),...(e.inspection?{inspection:e.inspection}:{})};
   if(process.argv.includes('--json'))console.log(JSON.stringify(report));
-  else console.error(`${e.code&&e.exit?e.message:e.code==='STALE_INSPECTION'?'화면 또는 입력이 달라졌습니다. 후보를 다시 조사해 주세요.':e.code==='REGION_UNSUPPORTED'?'선택한 범위는 아직 변환할 수 없습니다. 다른 후보를 선택해 주세요.':'변환에 실패했습니다. 입력과 출력 경로를 확인해 주세요.'}${report.diagnostics.length?'\n'+report.diagnostics.map(d=>d.message).join('\n'):''}${e.inspection?'\n'+candidatesText(e.inspection):''}`);
+  else console.error(`${message??(e.code&&e.exit?e.message:'작업에 실패했습니다. 입력과 출력 경로를 확인해 주세요.')}${report.diagnostics.length?'\n'+report.diagnostics.map(d=>d.message).join('\n'):''}${e.inspection?'\n'+candidatesText(e.inspection):''}${recordOperation?`\n${logSaved?`변환 기록: .local/logs (작업 ${logContext.jobId})`:'변환 기록을 저장하지 못했습니다.'}`:''}`);
   process.exitCode=exitCode;
 });

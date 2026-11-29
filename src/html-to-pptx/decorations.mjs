@@ -1,10 +1,11 @@
 import {resolveAsset} from './assets.mjs';
 // A separate blank page receives only computed backgrounds. Source elements,
 // text, scripts, pseudo-elements and source stylesheets never enter this page.
-export async function captureDecorations(session,model,measurements,selector){
+export async function captureDecorations(session,model,measurements,selector,includedSlideIds=null){
   let surface;const cache=new Map();
   try{
   for(const [index,slide] of model.slides.entries()){
+    if(includedSlideIds&&!includedSlideIds.has(slide.id))continue;
     const m=measurements.find(m=>m.slideId===slide.id);if(!m)continue;
     const targets=[...(slide.background?.image&&slide.background.image!=='none'?[{background:slide.background,box:{w:slide.widthCssPx,h:slide.heightCssPx},sourceRef:null}]:[]),...slide.nodes.filter(n=>n.kind==='shape'&&n.style.backgroundImage&&n.style.backgroundImage!=='none').map(n=>({background:n.style,box:n.boxCssPx,sourceRef:n.sourceRef}))];
     for(const target of targets){
@@ -29,6 +30,34 @@ export async function captureDecorations(session,model,measurements,selector){
         if(!model.assets.some(a=>a.id===captured.asset.id))model.assets.push({...captured.asset,role:'background-art'});
       }
       target.background.assetId=captured.asset.id;target.background.capture=captured.capture;
+    }
+    for(const node of slide.nodes.filter(n=>n.kind==='image'&&n.content.decorationCapture)){
+      const spec=node.content.decorationCapture;
+      const properties=await session.page.evaluate(({selector,index,ref,spec})=>{
+        const root=document.querySelectorAll(selector)[index],source=[root,...root.querySelectorAll('*')].find(e=>ref.elementId?e.dataset.sourceId===ref.elementId:e.dataset.sourcePath===ref.path);
+        if(!source||!['border','clipped-ellipse'].includes(spec.kind)||spec.kind==='clipped-ellipse'&&!['::before','::after'].includes(spec.pseudo))throw new Error('Decoration source missing');
+        const st=getComputedStyle(source,spec.kind==='clipped-ellipse'?spec.pseudo:null),sides=['Top','Right','Bottom','Left'].map(side=>({width:parseFloat(st[`border${side}Width`]),style:st[`border${side}Style`],color:st[`border${side}Color`]}));
+        const color=value=>/^rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i.test(value);
+        if(!sides.every(side=>Number.isFinite(side.width)&&side.width>=0&&side.width<=1024&&['none','solid'].includes(side.style)&&color(side.color))||!color(st.backgroundColor))throw new Error('Decoration paint unsupported');
+        if(spec.kind==='clipped-ellipse'&&(!['""'].includes(st.content)||!['TopLeft','TopRight','BottomRight','BottomLeft'].every(corner=>st[`border${corner}Radius`]==='50%')))throw new Error('Decoration geometry changed');
+        return {sides,fill:spec.kind==='clipped-ellipse'?st.backgroundColor:'transparent'};
+      },{selector,index,ref:node.sourceRef,spec});
+      const key=JSON.stringify([spec,properties,node.boxCssPx,m.renderScale]);let captured=cache.get(key);
+      if(!captured){
+        surface??=await session.context.newPage();await surface.setViewportSize(m.referenceSize);
+        await surface.setContent('<!doctype html><html><head><style>html,body{margin:0;padding:0;background:transparent}</style></head><body></body></html>');
+        const handle=await surface.evaluateHandle(({properties,spec,box,scale})=>{
+          const clip=document.createElement('div');clip.style.cssText=`position:absolute;left:0;top:0;margin:0;padding:0;border:0;overflow:hidden;box-sizing:border-box;width:${box.w}px;height:${box.h}px;transform:scale(${scale});transform-origin:0 0`;
+          const paint=document.createElement('div'),outer=spec.outerBox??box;paint.style.cssText=`position:absolute;box-sizing:border-box;margin:0;padding:0;left:${outer.x-box.x}px;top:${outer.y-box.y}px;width:${outer.w}px;height:${outer.h}px`;
+          paint.style.backgroundColor=properties.fill;paint.style.borderRadius=spec.kind==='clipped-ellipse'?'50%':'0';
+          for(const [index,side] of ['Top','Right','Bottom','Left'].entries()){const border=properties.sides[index];paint.style[`border${side}Width`]=`${border.width}px`;paint.style[`border${side}Style`]=border.style;paint.style[`border${side}Color`]=border.color;}
+          clip.append(paint);document.body.append(clip);return clip;
+        },{properties,spec,box:node.boxCssPx,scale:m.renderScale});
+        const bytes=await handle.asElement().screenshot({animations:'disabled',scale:'css',omitBackground:true});await handle.dispose();
+        captured={asset:resolveAsset(`data:image/png;base64,${bytes.toString('base64')}`)};cache.set(key,captured);
+        if(!model.assets.some(a=>a.id===captured.asset.id))model.assets.push({...captured.asset,role:'background-art'});
+      }
+      node.content={assetId:captured.asset.id,artworkOnly:true};
     }
   }
   }finally{await surface?.close();}

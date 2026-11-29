@@ -6,13 +6,25 @@ const messages={
   PPTX_PREVIEW_UNAVAILABLE:'미리보기를 만들지 못했지만 읽어 낸 내용을 HTML로 내려받을 수 있습니다. 배치를 확인해 주세요.',
   PPTX_PREVIEW_LAYOUT_APPROXIMATED:'미리보기 일부 배치가 원본과 다를 수 있습니다. 원본과 비교해 주세요.',
   PPTX_GROUP_SCALE_APPROXIMATED:'배율이 적용된 그룹의 위치와 크기는 옮겼지만 글자 크기와 선 굵기, 셀 여백은 원본과 다를 수 있습니다.',
+  PPTX_EQUATION_SIZE_APPROXIMATED:'수식의 명시된 크기는 조정했지만, 상속된 글꼴 크기는 원본과 다를 수 있습니다. PowerPoint에서 확인해 주세요.',
   PPTX_SHAPE_IMAGE_APPROXIMATED:'HTML에서는 SVG 도형을 편집할 수 있지만, 다시 만든 PPT에서는 그림으로 저장되어 개별 편집할 수 없습니다.',
+  PPTX_HAIRLINE_APPROXIMATED:'아주 가는 선을 보이는 두께로 바꾸어 표시했습니다. 화면이나 출력 크기에 따라 원본과 선 굵기가 다를 수 있습니다.',
+  PPTX_GRADIENT_IMAGE_FALLBACK:'그라데이션 도형을 그림으로 보존했습니다. 도형과 색상을 개별 편집할 수 없으며, 색과 테두리는 원본과 다를 수 있습니다.',
+  PPTX_GRADIENT_NATIVE_PRESERVED:'HTML에서는 타원을 그림으로 표시하며, 다시 만든 PowerPoint에서 채움과 테두리의 그라데이션을 편집할 수 있습니다.',
+  PPTX_SYSTEM_COLOR_APPROXIMATED:'저장된 시스템 색상을 그림에 고정했습니다. 컴퓨터의 화면 설정에 따라 원본 색상과 다를 수 있습니다.',
   PPTX_IMAGE_APPEARANCE_APPROXIMATED:'사진은 보존하지만 색상·자유형 마스크·그림자 등 일부 효과가 생략되어 원본과 다를 수 있습니다.',
   BACKGROUND_JPEG_UNVERIFIED:'JPEG 배경의 구조는 확인했지만 그림 전체를 읽을 수 있는지는 확인하지 못했습니다. 출력 화면을 확인해 주세요.',
   PPTX_IMAGE_DUOTONE_BAKED:'듀오톤 색상 효과를 그림에 적용했습니다. 효과를 별도 설정으로 편집할 수 없습니다.',
   PPTX_ANIMATION_OMITTED:'애니메이션과 화면 전환은 정적 HTML에서 재현되지 않습니다.',
+  PPTX_TRANSITION_NATIVE_PRESERVED:'화면 전환은 HTML에서 재생되지 않지만 PowerPoint로 다시 저장하면 복원됩니다.',
   PPTX_MATH_IMAGE_FALLBACK:'수식을 그림으로 보존했으며 수식 자체는 편집할 수 없습니다. 배치가 원본과 다를 수 있습니다.',
   PPTX_CHART_IMAGE_FALLBACK:'원본 차트를 그림으로 보존했습니다. 이 차트는 편집할 수 없습니다.',
+  PPTX_CHART_NATIVE_PRESERVED:'HTML에서는 차트를 그림으로 표시합니다. 다시 만든 PowerPoint에는 편집 가능한 차트와 데이터가 복원됩니다.',
+  PPTX_EQUATION_NATIVE_PRESERVED:'HTML에서는 수식을 그림으로 표시합니다. 다시 만든 PowerPoint에는 편집 가능한 수식이 복원됩니다.',
+  PPTX_EQUATION_THEME_APPROXIMATED:'수식에 원본 테마 글꼴 또는 색상이 있어 PowerPoint에서 모양이 달라질 수 있습니다.',
+  PPTX_CHART_PRECISION_RISK:'일부 차트 값은 자릿수가 길어 Excel에서 편집하거나 다시 저장할 때 정밀도가 달라질 수 있습니다.',
+  PPTX_LINE_EFFECT_PREVIEW_APPROXIMATED:'선 효과의 HTML 미리보기는 원본과 다를 수 있습니다. PowerPoint에는 편집 가능한 선과 효과를 보존합니다.',
+  PRESERVED_PREVIEW_CHANGED:'보존된 차트·수식의 미리보기 또는 선 효과가 바뀌어 원래 객체를 안전하게 복원할 수 없습니다. 바뀐 부분을 원래대로 돌린 뒤 다시 시도해 주세요.',
   PPTX_MATH_TABLE_BORDER_OMITTED:'수식 그림에 포함되지 않은 표 테두리는 빠질 수 있습니다. 원본과 비교해 주세요.',
   PPTX_TABLE_STYLE_APPROXIMATED:'표 내용은 보존했지만 일부 셀의 배경·테두리 또는 서식은 원본과 다를 수 있습니다.',
   PPTX_SHADOW_OMITTED:'바깥 그림자는 표시하지 않았습니다. 원본과 비교해 주세요.',
@@ -51,6 +63,8 @@ const messages={
   TABLE_HEIGHT_EXPANDED:'표가 셀 내용에 맞춰 늘어나 표시된 높이로 저장됩니다. 원본과 비교해 주세요.',
   PARAGRAPH_SPACING_APPROXIMATED:'문단 들여쓰기나 앞뒤 간격이 일부 달라질 수 있습니다. 변환 결과를 확인해 주세요.',
   SVG_TEXT_APPROXIMATED:'글자 너비를 비슷하게 맞췄습니다. PPT에서 글자 모양과 겹침을 확인해 주세요.',
+  PRINT_LAYOUT_USED:'숨겨진 장표를 읽기 위해 HTML에 작성된 인쇄용 배치를 사용했습니다. 원본 화면과 결과를 비교해 주세요.',
+  HTML_PREVIEW_UNAVAILABLE:'장표가 많고 HTML 크기가 커 미리보기를 생략했습니다. 진단과 결과 파일을 확인해 주세요.',
   SCRIPT_REQUIRED:'스크립트 실행이 필요한 HTML입니다. 장표 내용이 포함된 정적 HTML로 저장해 주세요.',
   UNSUPPORTED_OBJECT:'지원하지 않는 표현이 있습니다. 해당 장표의 복잡한 효과를 제거하거나 기본 글자와 도형으로 바꿔 주세요.',
   SVG_TEXT_NOT_EDITABLE:'장표 안의 SVG 글자를 편집 가능한 글자로 읽는 기능은 아직 지원하지 않습니다. 해당 글자를 HTML 글자로 바꾼 정적 장표를 사용해 주세요.',
@@ -78,11 +92,30 @@ const knownObjectErrors=new Map([
 // Fixed reasons plus narrowly bounded labels cross the UI boundary. Never
 // forward exception text, selectors, source paths, or an arbitrary message.
 const reasons={
+  PPTX_EQUATION_THEME_FIXED:'수식의 원본 테마 색을 현재 색상으로 고정했습니다. PPT 테마를 바꿔도 이 색은 자동으로 바뀌지 않습니다.',
+  BROWSER_LOAD_TIMEOUT:'브라우저에서 장표를 불러오는 시간이 초과됐습니다. 다시 시도하거나 파일을 나눠 주세요.',
+  BROWSER_NAVIGATION_FAILED:'브라우저에서 장표를 열지 못했습니다. 브라우저 설치와 입력 파일을 확인해 주세요.',
+  PPTX_CHART_NATIVE_PRESERVATION_FAILED:'차트를 편집 가능한 형태로 안전하게 보존하지 못해 변환을 중단했습니다.',
+  PPTX_GRADIENT_NATIVE_PRESERVED:'HTML에서는 타원을 그림으로 표시하며 PowerPoint에서 채움과 테두리를 편집할 수 있습니다.',
+  PPTX_TRANSITION_NATIVE_PRESERVED:'화면 전환은 HTML에서 재생되지 않지만 PowerPoint로 다시 저장하면 복원됩니다.',
+  PPTX_CHART_NATIVE_PRESERVED:'HTML에서는 차트를 그림으로 표시하며 PowerPoint에서 차트와 데이터를 편집할 수 있도록 보존했습니다.',
+  PPTX_EQUATION_NATIVE_PRESERVED:'HTML에서는 수식을 그림으로 표시하며 PowerPoint에서 수식을 편집할 수 있도록 보존했습니다.',
+  PPTX_EQUATION_THEME_APPROXIMATED:'원본 테마 글꼴 또는 색상에 따라 수식 모양이 달라질 수 있습니다.',
+  PPTX_EQUATION_PREVIEW_BUSY:'다른 PowerPoint 작업을 보호하기 위해 수식 미리보기를 만들지 못했습니다. 작업을 저장하고 PowerPoint를 종료한 뒤 다시 시도해 주세요.',
+  PPTX_EQUATION_PREVIEW_UNAVAILABLE:'PowerPoint를 사용할 수 없어 수식 미리보기를 만들지 못했습니다.',
+  PPTX_EQUATION_PREVIEW_TIMEOUT:'수식 미리보기 생성 시간이 초과됐습니다. PowerPoint 상태를 확인한 뒤 다시 시도해 주세요.',
+  PPTX_EQUATION_PREVIEW_FAILED:'수식 미리보기를 만들지 못했습니다. 원본과 표시 상자를 확인해 주세요.',
+  PPTX_LINE_EFFECT_PREVIEW_APPROXIMATED:'HTML의 광채와 그림자 미리보기는 원본과 다를 수 있습니다.',
+  PPTX_PREVIEW_SKIPPED_SIZE:'HTML 크기가 커 미리보기를 생략했습니다. 다운로드한 HTML에서 배치를 확인해 주세요.',
+  HTML_DECORATION_IMAGE_FALLBACK:'테두리 또는 잘린 장식을 그림으로 보존했습니다. 해당 장식은 개별 선·도형으로 편집할 수 없습니다.',
   HTML_DECLARED_SLIDE_HIDDEN:'장표 표식은 있지만 화면에서 숨겨져 있어 측정하지 못했습니다. 장표를 화면에 표시한 뒤 다시 변환해 주세요.',
   HTML_BORDER_STYLE_UNSUPPORTED:'실선으로 그린 단색 테두리만 편집 가능한 선으로 옮길 수 있습니다.',
   HTML_BORDER_CORNER_UNSUPPORTED:'둥근 모서리나 이웃 테두리와 만나는 모서리는 직선으로 그리면 모양이 달라집니다.',
   HTML_BORDER_COMPOSITION_UNSUPPORTED:'이 테두리는 그림, 여러 조각, 투명도 또는 변환 효과와 함께 그려져 선으로 분리하기 어렵습니다.',
   PAGINATION_TIMEOUT:'시간 안에 문서 전체의 배치를 확인할 수 없습니다. 문서를 작은 구간으로 나눠 다시 분석해 주세요.',
+  PAGINATION_TILE_SCREENSHOT_TIMEOUT:'문서 화면을 캡처하는 시간이 초과되었습니다. 다시 분석해 주세요.',
+  PAGINATION_TILE_SCREENSHOT_FAILED:'문서 화면을 캡처하지 못했습니다. 다시 분석해 주세요.',
+  PAGINATION_TILE_INVALID_PNG:'캡처한 문서 이미지가 손상되었거나 형식이 올바르지 않습니다. 다시 분석해 주세요.',
   PAGINATION_LAYOUT_UNSUPPORTED:'숨긴 내용, 스크롤 영역, 겹침 또는 표현을 재현하기 어려운 서식이 있어 분할할 수 없습니다. 원본의 해당 배치를 정리한 뒤 다시 분석해 주세요.',
   PAGINATION_OVERSIZE:'한 장에 들어가지 않는 객체나 겹친 요소 묶음이 있습니다. PPT 크기를 늘리거나 원본에서 해당 내용을 나눠 주세요.',
   SIZE_ORIGINAL_ASPECT_MISMATCH:'원본 PPT 크기 정보와 모든 장표의 비율이 다릅니다. 원본 PPT에서 HTML을 다시 만들거나 출력 크기를 직접 지정해 주세요.',
@@ -99,18 +132,20 @@ const reasons={
   PPTX_CHART_PRESENTATION_UNSUPPORTED:'차트 데이터와 내장 연결은 검증했지만 이 차트의 스타일 또는 막대 간격은 아직 재현하지 못합니다.',
   PPTX_CHART_IMAGE_FALLBACK:'원본 차트를 그림으로 보존했습니다. 이 차트는 편집할 수 없습니다.',
   PPTX_CHART_IMAGE_UNAVAILABLE:'PowerPoint를 사용할 수 없어 차트 그림을 추출하지 못했습니다.',
+  PPTX_CHART_IMAGE_BUSY:'사용 중인 PowerPoint를 보호하기 위해 차트 그림 추출을 중단했습니다. 열려 있는 작업을 저장하고 PowerPoint를 종료한 뒤 다시 시도해 주세요.',
   PPTX_CHART_IMAGE_OPEN_FAILED:'PowerPoint에서 읽기 전용으로 프레젠테이션을 열지 못했습니다.',
   PPTX_CHART_IMAGE_SECURITY_FAILED:'PowerPoint에서 매크로 실행 차단을 설정하지 못해 차트 그림 추출을 중단했습니다.',
   PPTX_CHART_IMAGE_FAILED:'PowerPoint에서 차트 그림을 추출하지 못했습니다. 원본과 PowerPoint 상태를 확인해 주세요.',
   PPTX_CHART_IMAGE_NOT_FOUND:'PowerPoint에서 지정한 슬라이드의 차트를 찾지 못했습니다.',
   PPTX_CHART_IMAGE_ID_AMBIGUOUS:'슬라이드의 객체 ID가 중복되어 추출할 차트를 안전하게 구분할 수 없습니다.',
-  PPTX_CHART_IMAGE_BLOCKED:'문서의 다른 안전성 또는 구조 오류가 있어 차트 그림 추출을 실행하지 않았습니다.',
+  PPTX_CHART_IMAGE_BLOCKED:'다른 변환 제한이나 안전성·구조 오류가 있어 차트 그림 추출을 실행하지 않았습니다. 함께 표시된 원인을 확인해 주세요.',
   PPTX_CHART_IMAGE_TIMEOUT:'PowerPoint의 차트 그림 추출 시간이 초과됐습니다.',
   PPTX_INVALID_COORDINATES:'객체의 위치·크기·회전 수치가 없거나 올바르지 않습니다.',
   PPTX_INVALID_CROP:'그림의 자르기 비율이 유효 범위를 벗어났습니다.',
   PPTX_UNUSED_EMBEDDED_PACKAGE:'현재 차트에 연결되지 않은 내장 문서가 있어 안전하게 가져올 수 없습니다.',
   PPTX_EMBEDDED_LINK_UNVERIFIED:'차트 오류로 내장 문서의 연결을 확인하지 못했습니다. 차트 오류를 먼저 확인해 주세요.',
   PPTX_UNEXPECTED_PACKAGE_RELATIONSHIP:'검증된 차트 데이터 외의 내장 패키지 연결이 있어 가져올 수 없습니다.',
+  PPTX_UNVERIFIED_CHART_PART:'문서의 모든 차트를 검증하지 못해 PowerPoint에서 차트 그림을 추출하지 않았습니다.',
   PPTX_XML_INVALID:'PPTX 내부 XML 문서의 구조가 손상되었거나 올바르지 않습니다.',
   PPTX_REQUIRED_PART_MISSING:'PPTX에서 참조하는 필수 구성 파일이 없습니다.',
   PPTX_XML_UNSAFE:'DTD 또는 엔터티 선언이 포함되어 안전하게 가져올 수 없습니다.',
@@ -152,6 +187,9 @@ const reasons={
   PPTX_GROUP_TRANSFORM_UNSUPPORTED:'배율이나 변형이 적용된 그룹을 아직 보존하지 못합니다.',
   PPTX_GROUP_SCALE_APPROXIMATED:'배율이 적용된 그룹의 위치와 크기는 옮겼지만 글자 크기와 선 굵기, 셀 여백은 원본과 다를 수 있습니다.',
   PPTX_SHAPE_IMAGE_APPROXIMATED:'HTML에서는 SVG 도형을 편집할 수 있지만, 다시 만든 PPT에서는 그림으로 저장되어 개별 편집할 수 없습니다.',
+  PPTX_HAIRLINE_APPROXIMATED:'아주 가는 선을 보이는 두께로 바꾸어 표시했습니다. 화면이나 출력 크기에 따라 원본과 선 굵기가 다를 수 있습니다.',
+  PPTX_GRADIENT_IMAGE_FALLBACK:'그라데이션 도형을 그림으로 보존했습니다. 도형과 색상을 개별 편집할 수 없으며, 색과 테두리는 원본과 다를 수 있습니다.',
+  PPTX_SYSTEM_COLOR_APPROXIMATED:'저장된 시스템 색상을 그림에 고정했습니다. 컴퓨터의 화면 설정에 따라 원본 색상과 다를 수 있습니다.',
   PPTX_IMAGE_APPEARANCE_APPROXIMATED:'사진은 보존하지만 색상·자유형 마스크·그림자 등 일부 효과가 생략되어 원본과 다를 수 있습니다.',
   PPTX_IMAGE_DUOTONE_BAKED:'듀오톤 색상 효과를 그림에 적용했습니다. 효과를 별도 설정으로 편집할 수 없습니다.',
   PPTX_MATH_IMAGE_FALLBACK:'수식을 그림으로 보존했으며 수식 자체는 편집할 수 없습니다. 배치가 원본과 다를 수 있습니다.',
@@ -332,6 +370,7 @@ const chartPropertyDetails=new Map([
   ['orientation|val|maxMin','역방향 축(orientation=maxMin)은 아직 지원하지 않습니다.']
 ]);
 const textStyleDetails=new Map([
+  ['outline|hairline','너비가 0인 글자 외곽선은 PowerPoint에서 보이지만 아직 그대로 옮기지 못합니다.'],
   ['strike|sngStrike','단일 취소선(strike=sngStrike)은 아직 옮기지 못합니다.'],
   ['strike|dblStrike','이중 취소선(strike=dblStrike)은 아직 옮기지 못합니다.'],
   ['cap|all','전체 대문자 변환(cap=all)은 아직 옮기지 못합니다.'],
@@ -355,7 +394,7 @@ const textStyleDetails=new Map([
   ['effect|hlinkClick','글자 클릭 연결(hlinkClick)은 아직 옮기지 못합니다.'],
   ['effect|hlinkMouseOver','글자 마우스오버 연결(hlinkMouseOver)은 아직 옮기지 못합니다.']
 ]);
-const objectTypes=new Set(['text','shape','image','group','table','chart','background','font','line']);
+const objectTypes=new Set(['text','shape','image','group','table','chart','equation','background','font','line']);
 function safeLabel(value){
   if(typeof value!=='string')return null;
   const label=value.replace(/[\u0000-\u001f\u007f]/g,' ').trim();
@@ -372,14 +411,16 @@ export function publicDiagnostic(item,slides=[]){
   if(item.blocking===true&&severity==='error'){result.blocking=true;result.message='변환 중단: '+result.message;}
   if(Object.hasOwn(reasons,item.reasonKey)){
     result.reasonKey=item.reasonKey;result.reason=reasons[item.reasonKey];
+    if(item.reasonKey==='PPTX_EQUATION_THEME_FIXED'&&severity==='warning')result.message=result.reason;
+    if(code==='RENDER_INCOMPLETE'&&['BROWSER_LOAD_TIMEOUT','BROWSER_NAVIGATION_FAILED'].includes(item.reasonKey))result.message=result.reason;
     if(code==='SLIDE_ROOT_REQUIRED'&&item.reasonKey==='HTML_DECLARED_SLIDE_HIDDEN')result.message=result.reason;
     if(code==='UNSUPPORTED_OBJECT'&&item.reasonKey.startsWith('HTML_BORDER_')&&['위','오른쪽','아래','왼쪽'].includes(item.borderSide)){
       const name=safeLabel(item.objectName);
       result.message=`${name?name+' 객체의 ':''}${item.borderSide}쪽 테두리를 생략했습니다. ${result.reason}`;
     }
-    if(code==='PAGINATION_UNSUPPORTED'&&['PAGINATION_TIMEOUT','PAGINATION_LAYOUT_UNSUPPORTED','PAGINATION_OVERSIZE'].includes(item.reasonKey))result.message=result.reason;
+    if(code==='PAGINATION_UNSUPPORTED'&&['PAGINATION_TIMEOUT','PAGINATION_TILE_SCREENSHOT_TIMEOUT','PAGINATION_TILE_SCREENSHOT_FAILED','PAGINATION_TILE_INVALID_PNG','PAGINATION_LAYOUT_UNSUPPORTED','PAGINATION_OVERSIZE'].includes(item.reasonKey))result.message=result.reason;
     if((item.reasonKey==='SIZE_ORIGINAL_ASPECT_OVERRIDE'&&item.code==='UNSUPPORTED_OBJECT'&&severity==='warning')||(['SIZE_ORIGINAL_ASPECT_MISMATCH','SIZE_TARGET_OUT_OF_RANGE'].includes(item.reasonKey)&&item.code==='INPUT_INVALID'&&severity==='error'))result.message=reasons[item.reasonKey];
-    if(['HTML_PPTX_PARAGRAPH_LAYOUT_APPROXIMATED','HTML_PPTX_BULLET_LAYOUT_APPROXIMATED','HTML_PPTX_SHADOW_OMITTED','PPTX_PARAGRAPH_INDENT_APPROXIMATED','PPTX_PARAGRAPH_SPACING_APPROXIMATED','PPTX_LINE_SPACING_APPROXIMATED','PPTX_TEXT_BASELINE_APPROXIMATED','PPTX_PARAGRAPH_ALIGNMENT_APPROXIMATED','PPTX_INHERITED_SIZE_APPROXIMATED','PPTX_AUTONUM_APPROXIMATED','PPTX_TEXT_TAB_APPROXIMATED','PPTX_TEXT_HIGHLIGHT_APPROXIMATED','PPTX_TABLE_TEXT_COLOR_APPROXIMATED','PPTX_EMBEDDED_FONT_LOCAL_ONLY'].includes(item.reasonKey)&&severity==='warning')result.message=reasons[item.reasonKey];
+    if(['PPTX_PREVIEW_SKIPPED_SIZE','HTML_DECORATION_IMAGE_FALLBACK','HTML_PPTX_PARAGRAPH_LAYOUT_APPROXIMATED','HTML_PPTX_BULLET_LAYOUT_APPROXIMATED','HTML_PPTX_SHADOW_OMITTED','PPTX_PARAGRAPH_INDENT_APPROXIMATED','PPTX_PARAGRAPH_SPACING_APPROXIMATED','PPTX_LINE_SPACING_APPROXIMATED','PPTX_TEXT_BASELINE_APPROXIMATED','PPTX_PARAGRAPH_ALIGNMENT_APPROXIMATED','PPTX_INHERITED_SIZE_APPROXIMATED','PPTX_AUTONUM_APPROXIMATED','PPTX_TEXT_TAB_APPROXIMATED','PPTX_TEXT_HIGHLIGHT_APPROXIMATED','PPTX_TABLE_TEXT_COLOR_APPROXIMATED','PPTX_EMBEDDED_FONT_LOCAL_ONLY'].includes(item.reasonKey)&&severity==='warning')result.message=reasons[item.reasonKey];
     if(item.blocking===true&&severity==='error'){result.blocking=true;result.message='변환 중단: '+reasons[item.reasonKey];}
     if(item.objectType==='chart'&&severity==='error'&&item.reasonKey.startsWith('PPTX_CHART_')){
       const detail=item.chartDetail,parts=[detail?.element,detail?.attribute,detail?.value];

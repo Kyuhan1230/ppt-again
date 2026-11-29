@@ -7,6 +7,8 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {createErrorLogger} from '../src/html-to-pptx/error-log.mjs';
 import {createHtmlServer} from '../src/html-to-pptx/server.mjs';
 
@@ -85,6 +87,36 @@ test('CI keeps the cause of a failed CLI inspection without an HTTP status',asyn
   assert.deepEqual(critical[0].error.cause.locations,['src/html-to-pptx/job-runner.mjs:102:77']);
   assert.equal(critical[0].resourceUsage.elapsedMs,12000);
   assert.doesNotMatch(JSON.stringify({critical,recent}),/private-/);
+});
+
+test('a failed CLI inspection and conversion write safe exit codes that CI can summarize',async t=>{
+  const workspace=fileURLToPath(new URL('../',import.meta.url)),parent=path.join(workspace,'tmp');
+  await fs.mkdir(parent,{recursive:true});const directory=await fs.mkdtemp(path.join(parent,'isolated-cli-log-'));
+  t.after(async()=>{
+    const root=await fs.realpath(parent),target=await fs.realpath(directory),relative=path.relative(root,target);
+    if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative))throw new Error('Unsafe temporary directory');
+    await fs.rm(target,{recursive:true,force:true});
+  });
+  await fs.mkdir(path.join(directory,'src'),{recursive:true});
+  await fs.cp(new URL('../src/html-to-pptx/',import.meta.url),path.join(directory,'src','html-to-pptx'),{recursive:true});
+  const cli=path.join(directory,'src','html-to-pptx','cli.mjs'),input=path.join(directory,'private-input-name.html');
+  await fs.writeFile(input,'<section><img src="private-asset-name.png">private-document-text</section>');
+  const run=(...args)=>spawnSync(process.execPath,[cli,...args,'--json'],{encoding:'utf8',timeout:120000});
+  const inspect=run('inspect',input);assert.equal(inspect.status,1,inspect.stderr||inspect.stdout);
+  const usage=run('inspect',path.join(directory,'private-missing.html'));assert.equal(usage.status,2,usage.stderr||usage.stdout);
+  const conversion=run('convert',path.join(directory,'private-missing.html'),'--output',path.join(directory,'private-output.pptx'));
+  assert.equal(conversion.status,2,conversion.stderr||conversion.stdout);assert.equal(JSON.parse(conversion.stdout).logSaved,true);
+  const logs=path.join(directory,'.local','logs'),files=await fs.readdir(logs);
+  const readLog=async prefix=>(await fs.readFile(path.join(logs,files.find(name=>name.startsWith(prefix))),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  const records=await readLog('errors-'),conversions=await readLog('conversions-');
+  assert.deepEqual(records.map(record=>record.cliExitCode),[1,2,2]);
+  assert.equal(records[0].operation,'inspect-html');assert.equal(records[0].statusCode,undefined);
+  assert.equal(conversions.length,1);assert.equal(conversions[0].outcome,'failed');assert.equal(conversions[0].cliExitCode,2);
+  const {readCiErrorSummaries}=await import('../scripts/report-ci-errors.mjs');
+  const summary=await readCiErrorSummaries(pathToFileURL(logs+path.sep));
+  assert.equal(summary.critical.length,1);assert.equal(summary.critical[0].operation,'inspect-html');assert.equal(summary.critical[0].cliExitCode,1);
+  assert.equal(summary.recent.length,3);assert.deepEqual(summary.recent.map(record=>record.cliExitCode),[1,2,2]);
+  assert.doesNotMatch(JSON.stringify({records,conversions,summary}),/private-/);
 });
 
 test('concurrent writes stay ordered and only one bounded archive is retained',async t=>{

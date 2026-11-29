@@ -73,6 +73,9 @@ export async function measurePaginatedInput(input, runtime, { viewport } = {}) {
     return result;
   };
   if (result.diagnostics.some(item => item.severity === 'error')) return result;
+  if (input.preservedNative?.length) {
+    return reject('보존된 차트·수식·도형을 편집 가능한 상태로 문서 분할하는 기능은 아직 지원하지 않습니다.', 'PAGINATION_PRESERVED_NATIVE_UNSUPPORTED');
+  }
   if (input.profile !== 'static-slides-v1' || input.embeddedSlides || input.source.slideSelector !== null) {
     return reject('문서 전체를 나누는 기능은 일반 HTML 문서에 사용할 수 있습니다.');
   }

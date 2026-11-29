@@ -1,4 +1,4 @@
-import {parse} from 'parse5';
+import {parseHtml as parse} from './html-parser.mjs';
 import * as cssTree from 'css-tree';
 import {assetPath, resolveAsset, sha256} from './assets.mjs';
 import {diagnostic} from './model.mjs';
@@ -7,8 +7,11 @@ import {chartText} from './charts.mjs';
 import {readEmbeddedSlideData} from './embedded-slide-data.mjs';
 import {validInlinePresetVector,recoverPresetVector} from './preset-vector.mjs';
 import {validTransition} from './transitions.mjs';
+import {readPreservedNativeDeclarations} from './preserved-native-input.mjs';
+import {readLineEffectsDeclarations} from './line-effects-input.mjs';
 import {validSizePolicy} from './size-policy-input.mjs';
 import {MIN_SLIDE_EMU,MAX_SLIDE_EMU} from './canvas.mjs';
+import {HTML_INPUT_MAX_BYTES} from './input-limits.mjs';
 
 export const attribute = (node, name) => node.attrs?.find(a => a.name === name)?.value;
 export function* walkHtml(node) { yield node; for (const child of node.childNodes ?? []) yield* walkHtml(child); }
@@ -24,7 +27,7 @@ export async function readInput({html, assets: provided = [], slideSelector = nu
     if(!validSizePolicy(sizePolicy))fail('INPUT_INVALID','장표 크기 정책이 올바르지 않습니다.');
     else input.sizePolicy={...sizePolicy};
   }
-  if (!original.trim() || Buffer.byteLength(original)>16*1024*1024) { fail('INPUT_INVALID','HTML 문자열이 없거나 16MiB를 초과합니다.'); return input; }
+  if (!original.trim() || Buffer.byteLength(original)>HTML_INPUT_MAX_BYTES) { fail('INPUT_INVALID','HTML 문자열이 없거나 16MiB를 초과합니다.'); return input; }
   if (slideSelector !== null && (typeof slideSelector!=='string'||!slideSelector.trim())) fail('INPUT_INVALID','장표 선택자는 비어 있지 않은 문자열이어야 합니다.');
   if (!Array.isArray(provided)) { fail('INPUT_INVALID','제공 자산 목록은 배열이어야 합니다.'); provided=[]; }
   const paths = new Set(); let total = 0;
@@ -95,11 +98,20 @@ export async function readInput({html, assets: provided = [], slideSelector = nu
     if(characters>2000000)fail('LIMIT_EXCEEDED','차트와 본문의 전체 문구가 2,000,000자를 초과합니다.');
   }
   const generated=nodes.find(n=>n.tagName==='html'&&attribute(n,'data-slidehandoff')!==undefined);
+  const preserved=readPreservedNativeDeclarations(tree);
+  input.diagnostics.push(...preserved.diagnostics);
+  if(preserved.objects.length&&!generated)fail('INPUT_INVALID','보존된 차트와 수식은 이 프로그램에서 만든 장표 HTML에서만 사용할 수 있습니다.');
+  input.preservedNative=generated?preserved.objects:[];
+  const lineEffects=readLineEffectsDeclarations(tree);
+  input.diagnostics.push(...lineEffects.diagnostics);
+  if(lineEffects.objects.length&&!generated)fail('INPUT_INVALID','보존된 선 효과는 이 프로그램에서 만든 장표 HTML에서만 사용할 수 있습니다.');
+  input.lineEffects=generated?lineEffects.objects:[];
   if(generated){
     const version=attribute(generated,'data-slidehandoff');
     if(!['1','2'].includes(version))fail('INPUT_INVALID','지원하지 않는 Slidehandoff HTML 버전입니다.');
     else input.profile=`editable-slides-v${version}`;
     const roots=nodes.filter(n=>attribute(n,'data-slide')!==undefined);
+    input.declaredSlideCount=roots.length;
     if(!roots.length||roots.length>200)fail('INPUT_INVALID','장표는 1~200장이어야 합니다.');
     input.pptxSizeEmu={width:Number(attribute(roots[0]??{},'data-ppt-width-emu')),height:Number(attribute(roots[0]??{},'data-ppt-height-emu'))};
     if(!Object.values(input.pptxSizeEmu).every(n=>Number.isSafeInteger(n)&&n>=MIN_SLIDE_EMU&&n<=MAX_SLIDE_EMU))fail('INPUT_INVALID','원본 PPT 장표 크기는 각 변이 1~56인치여야 합니다.');

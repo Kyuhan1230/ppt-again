@@ -122,12 +122,15 @@ test('unsupported master artwork cannot disappear from a successful reverse conv
   const r=await readPptx(zipSync(parts));assert.equal(r.status,'failed');assert.ok(r.diagnostics.some(d=>d.code==='UNSUPPORTED_OBJECT'));
 });
 
-test('scaled PPT groups cannot silently preserve boxes while losing text scale',async()=>{
+test('uniform PPT groups retain the original text size while mapping boxes',async()=>{
   const {readPptx}=await roundtripApi(),parts=unzipSync(await nativeFixture());let xml=strFromU8(parts['ppt/slides/slide1.xml']);
   const shape=xml.match(/<p:sp>.*?<\/p:sp>/s)[0];
   const group='<p:grpSp><p:nvGrpSpPr><p:cNvPr id="999" name="Scaled group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="9144000" cy="5143500"/><a:chOff x="0" y="0"/><a:chExt cx="4572000" cy="2571750"/></a:xfrm></p:grpSpPr>'+shape+'</p:grpSp>';
   parts['ppt/slides/slide1.xml']=strToU8(xml.replace(shape,group));
-  const r=await readPptx(zipSync(parts));assert.equal(r.status,'failed');assert.equal(r.model,null);assert.ok(r.diagnostics.some(d=>d.code==='UNSUPPORTED_OBJECT'));
+  const r=await readPptx(zipSync(parts));assert.equal(r.status,'parsed',JSON.stringify(r.diagnostics));
+  const heading=r.model.slides[0].nodes.find(n=>n.id==='heading');
+  assert.deepEqual(heading.boxCssPx,{x:192,y:96,w:960,h:192});assert.equal(heading.style.fontSize,32);
+  assert.equal(r.diagnostics.some(d=>d.reasonKey==='PPTX_GROUP_TRANSFORM_UNSUPPORTED'||d.reasonKey==='PPTX_GROUP_SCALE_APPROXIMATED'),false);
 });
 
 test('PPT parsing rejects external references, entities and expanded-size overflow',async()=>{

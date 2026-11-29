@@ -28,6 +28,59 @@ test('partial import preserves a math image fallback and reports that the formul
  assert.deepEqual(image.content.crop,{left:168,top:0,right:0,bottom:0});
  const d=result.diagnostics.find(d=>d.code==='PPTX_MATH_IMAGE_FALLBACK');assert.equal(d?.severity,'warning');assert.match(publicDiagnostic(d).message,/수식.*편집/);assert.match(exportHtml(result.model).html,/data:image\/png;base64,/);
 });
+test('an explicitly transparent simple outline does not hide the formula image fallback',async()=>{
+ const parts=await fixture(),key='ppt/slides/slide1.xml',xml=strFromU8(parts[key]);
+ const line='<a:ln w="0"><a:solidFill><a:srgbClr val="000000"><a:alpha val="0"/></a:srgbClr></a:solidFill><a:prstDash val="solid"/></a:ln>';
+ assert.match(xml,/<\/a:blipFill><\/p:spPr>/);parts[key]=strToU8(xml.replace('</a:blipFill></p:spPr>',`</a:blipFill>${line}</p:spPr>`));
+ const result=await readPptx(zipSync(parts),{allowPartial:true});assert.equal(result.status,'parsed',JSON.stringify(result.diagnostics));
+ assert.ok(result.model.slides[0].nodes.some(n=>n.kind==='image'));
+ assert.ok(result.diagnostics.some(d=>d.code==='PPTX_MATH_IMAGE_FALLBACK'));
+ assert.ok(!result.diagnostics.some(d=>d.code==='PPTX_OBJECT_PLACEHOLDER'));
+});
+test('a transparent outline cannot bypass the formula PNG validation',async()=>{
+ const parts=await fixture(),key='ppt/slides/slide1.xml',media=Object.keys(parts).find(k=>/^ppt\/media\/.*\.png$/.test(k));
+ const line='<a:ln w="0"><a:solidFill><a:srgbClr val="000000"><a:alpha val="0"/></a:srgbClr></a:solidFill><a:prstDash val="solid"/></a:ln>';
+ parts[key]=strToU8(strFromU8(parts[key]).replace('</a:blipFill></p:spPr>',`</a:blipFill>${line}</p:spPr>`));parts[media]=strToU8('not a PNG');
+ const result=await readPptx(zipSync(parts),{allowPartial:true});assert.equal(result.status,'failed');assert.ok(result.diagnostics.some(d=>d.blocking));
+});
+test('a formula placeholder with a transparent outline does not discard inherited layout effects',async()=>{
+ const parts=await fixture(),slide='ppt/slides/slide1.xml',layout='ppt/slideLayouts/slideLayout1.xml',xml=strFromU8(parts[slide]);
+ const fallback=xml.match(/<mc:Fallback>[\s\S]*?<\/mc:Fallback>/)?.[0];assert.ok(fallback);
+ const line='<a:ln w="0"><a:solidFill><a:srgbClr val="000000"><a:alpha val="0"/></a:srgbClr></a:solidFill><a:prstDash val="solid"/></a:ln>';
+ const changed=fallback.replace('<p:nvPr/>','<p:nvPr><p:ph type="body" idx="42"/></p:nvPr>').replace('</a:blipFill></p:spPr>',`</a:blipFill>${line}</p:spPr>`);
+ assert.notEqual(changed,fallback);assert.match(changed,/<p:ph type="body" idx="42"\/>/);
+ parts[slide]=strToU8(xml.replace(fallback,changed));
+ const layoutXml=strFromU8(parts[layout]),placeholder='<p:sp><p:nvSpPr><p:cNvPr id="42" name="Inherited placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="42"/></p:nvPr></p:nvSpPr><p:spPr><a:effectLst><a:outerShdw blurRad="127000" dist="63500" dir="2700000"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst></p:spPr></p:sp>';
+ assert.match(layoutXml,/<\/p:spTree>/);parts[layout]=strToU8(layoutXml.replace('</p:spTree>',placeholder+'</p:spTree>'));
+ const result=await readPptx(zipSync(parts),{allowPartial:true});assert.equal(result.status,'parsed',JSON.stringify(result.diagnostics));
+ assert.ok(result.diagnostics.some(d=>d.code==='PPTX_OBJECT_PLACEHOLDER'));
+ assert.ok(!result.diagnostics.some(d=>d.code==='PPTX_MATH_IMAGE_FALLBACK'));
+});
+test('colored zero-width lines and unverified effects do not disappear from formula fallbacks',async()=>{
+ const valid='<a:ln w="0"><a:solidFill><a:srgbClr val="000000"><a:alpha val="0"/></a:srgbClr></a:solidFill><a:prstDash val="solid"/></a:ln>';
+ const cases=[
+  valid.replace('<a:alpha val="0"/>',''),
+  valid.replace('val="0"/>','val="1"/>'),
+  valid.replace('val="0"/>','val="100000"/>'),
+  valid.replace('w="0"','w="12700"'),
+  valid.replace('<a:alpha val="0"/>','<a:alpha val="0"/><a:lumMod val="50000"/>'),
+  valid.replace('<a:alpha val="0"/>','<a:alpha val="0"/><a:alpha val="0"/>'),
+  valid.replace('<a:alpha val="0"/>','<a:alpha val="0" extra="1"/>'),
+  valid.replace('<a:ln w="0">','<a:ln w="0" extra="1">'),
+  valid.replace('<a:prstDash val="solid"/>','<a:prstDash val="dash"/>'),
+  valid.replace('</a:ln>','<a:effectLst><a:outerShdw/></a:effectLst></a:ln>'),
+ ];
+ for(const line of cases){
+  const parts=await fixture(),key='ppt/slides/slide1.xml',xml=strFromU8(parts[key]);parts[key]=strToU8(xml.replace('</a:blipFill></p:spPr>',`</a:blipFill>${line}</p:spPr>`));
+  const result=await readPptx(zipSync(parts),{allowPartial:true});assert.equal(result.status,'parsed',JSON.stringify(result.diagnostics));
+  assert.ok(!result.model.slides[0].nodes.some(n=>n.kind==='image'),line);
+  assert.ok(result.diagnostics.some(d=>d.code==='PPTX_OBJECT_PLACEHOLDER'),line);
+ }
+ const parts=await fixture(),key='ppt/slides/slide1.xml',xml=strFromU8(parts[key]);
+ parts[key]=strToU8(xml.replace('</a:blipFill></p:spPr>',`</a:blipFill>${valid}</p:spPr><p:style><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef></p:style>`));
+ const inherited=await readPptx(zipSync(parts),{allowPartial:true});assert.equal(inherited.status,'parsed');
+ assert.ok(inherited.diagnostics.some(d=>d.code==='PPTX_OBJECT_PLACEHOLDER'));
+});
 test('math image fill uses positive insets and clips negative insets on all sides',async()=>{
  const parts=await fixture(),key='ppt/slides/slide1.xml';
  parts[key]=strToU8(strFromU8(parts[key]).replace('l="-168"','l="20000" t="-50000" r="-50000" b="25000"'));

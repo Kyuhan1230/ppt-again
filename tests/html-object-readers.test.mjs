@@ -42,6 +42,8 @@ test('independent CSS border sides become editable flat lines in paint order',as
   assert.equal(nodes.find(n=>n.id==='caption').style.padding.left,13);
   const {xml,output}=await generated(result);
   assert.equal((xml.match(/prst="line"/g)??[]).length,3);
+  const doc=new DOMParser().parseFromString(xml,'application/xml');
+  for(const edge of edges){const prop=[...doc.getElementsByTagNameNS('*','cNvPr')].find(item=>item.getAttribute('name')===edge.id);const line=prop?.parentNode?.parentNode?.getElementsByTagNameNS('*','ln')[0];assert.equal(line?.getAttribute('cap'),'flat');}
   assert.match(xml,new RegExp(`<a:ln w="${Math.round(4*output.profile.pointScale*12700)}"[^>]*>`));
   assert.match(xml,/<a:srgbClr val="14283C"><a:alpha val="50000"\/>/i);
 });
@@ -59,6 +61,22 @@ test('adjacent unequal borders trim line ends and paint separate corner triangle
   const {xml}=await generated(result);
   assert.equal((xml.match(/prst="rtTriangle"/g)??[]).length,2);
   assert.match(xml,/<a:xfrm flipV="1" flipH="1"|<a:xfrm flipH="1" flipV="1"/);
+});
+
+test('flat CSS border lines keep their end caps through HTML re-entry and reject changed caps',async()=>{
+  const first=await measure(slide('<div id="edge" style="position:absolute;left:10px;top:20px;width:120px;height:70px;border-top:4px solid red"></div>'));
+  assert.deepEqual(errors(first),[],detail(first));
+  const html=exportHtml(first.model);assert.equal(html.status,'generated',JSON.stringify(html.diagnostics));
+  assert.match(html.html,/data-pptx-flat-cap/);
+  const second=await measure(html.html);assert.deepEqual(errors(second),[],detail(second));
+  const {xml}=await generated(second),doc=new DOMParser().parseFromString(xml,'application/xml');
+  const prop=[...doc.getElementsByTagNameNS('*','cNvPr')].find(item=>item.getAttribute('name')==='edge::border-top');
+  assert.equal(prop?.parentNode?.parentNode?.getElementsByTagNameNS('*','ln')[0]?.getAttribute('cap'),'flat');
+  const changed=html.html.replace(/(<line\b[^>]*data-pptx-flat-cap=""[^>]*style=")/,'$1stroke-linecap:round;');assert.notEqual(changed,html.html);
+  const altered=await measure(changed);assert.ok(errors(altered).some(item=>item.code==='UNSUPPORTED_OBJECT'));
+  assert.equal((await exportPptx(altered)).status,'failed');
+  const withoutMarker=changed.replace('data-pptx-flat-cap=""','');
+  const edited=await measure(withoutMarker);assert.ok(errors(edited).some(item=>item.code==='UNSUPPORTED_OBJECT'));
 });
 
 test('an unsupported asymmetric border reports the failing side and keeps the other side',async()=>{
@@ -225,6 +243,42 @@ test('inline overflow does not clip an inline-block child',async()=>{
   const {output}=await generated(result),ppt=await inspectPptxIndependently(output.pptxBytes);
   const shape=ppt.slides[0].objects.find(o=>o.fillColor==='FF0000');assert.ok(shape);
   assert.ok(Math.abs(shape.boxEmu.w/ppt.widthEmu-100/800)<0.002,'inline overflow must not truncate the visible child');
+});
+
+test('static overflow does not clip an absolutely positioned child with an outer containing block',async()=>{
+  const html=slide('<div style="width:20px;height:20px;overflow:hidden"><div id="outer-positioned" style="position:absolute;left:100px;top:50px;width:100px;height:40px;background:red"></div></div>');
+  const result=await measure(html);assert.deepEqual(errors(result),[],detail(result));
+  const {output}=await generated(result),ppt=await inspectPptxIndependently(output.pptxBytes);
+  const shape=ppt.slides[0].objects.find(item=>item.name==='outer-positioned');assert.ok(shape);
+  assert.ok(Math.abs(shape.boxEmu.w/ppt.widthEmu-100/800)<0.002);
+});
+
+test('overflow does not clip a viewport-fixed child without a containing block',async()=>{
+  const html=slide('<div style="width:20px;height:20px;overflow:hidden"><div id="viewport-fixed" style="position:fixed;left:100px;top:50px;width:100px;height:40px;background:red"></div></div>');
+  const result=await measure(html);assert.deepEqual(errors(result),[],detail(result));
+  const {output}=await generated(result),ppt=await inspectPptxIndependently(output.pptxBytes);
+  const shape=ppt.slides[0].objects.find(item=>item.name==='viewport-fixed');assert.ok(shape);
+  assert.ok(Math.abs(shape.boxEmu.w/ppt.widthEmu-100/800)<0.002);
+});
+
+test('overflow does clip a fixed child when its ancestor establishes a containing block',async()=>{
+  const html=slide('<div style="position:absolute;left:100px;top:100px;width:20px;height:20px;overflow:hidden;contain:layout"><div style="position:fixed;left:0;top:0;width:100px;height:40px;background:red"></div></div>');
+  const result=await measure(html);
+  await stoppedOrPreserved(result,async(_result,_xml,output)=>{
+    const ppt=await inspectPptxIndependently(output.pptxBytes),shape=ppt.slides[0].objects.find(o=>o.fillColor==='FF0000');
+    assert.ok(shape,'visible red portion must be represented');
+    assert.ok(shape.boxEmu.w/ppt.widthEmu<=20/800+0.002,'the 20px visible portion must not become the original 100px');
+  });
+});
+
+test('paint containment clips a fixed child even without overflow hidden',async()=>{
+  const html=slide('<div style="position:absolute;left:100px;top:100px;width:20px;height:20px;contain:paint"><div style="position:fixed;left:0;top:0;width:100px;height:40px;background:red"></div></div>');
+  const result=await measure(html);
+  await stoppedOrPreserved(result,async(_result,_xml,output)=>{
+    const ppt=await inspectPptxIndependently(output.pptxBytes),shape=ppt.slides[0].objects.find(o=>o.fillColor==='FF0000');
+    assert.ok(shape,'visible red portion must be represented');
+    assert.ok(shape.boxEmu.w/ppt.widthEmu<=20/800+0.002,'paint containment must clip the 100px child');
+  });
 });
 
 test('an image clipped by an ancestor is not silently extended in PPT',async()=>{

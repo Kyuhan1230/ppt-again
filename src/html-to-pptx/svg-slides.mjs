@@ -1,11 +1,11 @@
 import {diagnostic,validateModel} from './model.mjs';
 import {resolveAsset} from './assets.mjs';
-import {identifyFontMappings,installedNativeAliases} from './font-profiles.mjs';
+import {identifyFontMappings,installedNativeFaceAliases} from './font-profiles.mjs';
 
 // Repository-owned code in the script-disabled browser. SVG viewBox coordinates
 // define slides independently of the responsive page or its navigation scripts.
 async function measureSvgPage({paths,timeoutMs,fragments=false,selector='[data-slide]',slots=[],nativeAliases=[]}) {
-  const diagnostics=[],slides=[],measurements=[],fonts=new Map();let artworkBytes=0;
+  const diagnostics=[],slides=[],measurements=[],fonts=new Map(),fontChecks=new Map(),nativeMappings=new Map();let artworkBytes=0;
   const issue=(message,slideId=null,nodeId=null,severity='error',code='UNSUPPORTED_OBJECT')=>diagnostics.push({code,severity,slideId,nodeId,sourceRef:null,message});
   const wait=p=>Promise.race([p,new Promise((_,reject)=>setTimeout(()=>reject(new Error('SVG resource timeout')),timeoutMs))]);
   await wait(document.fonts.ready);
@@ -79,17 +79,19 @@ async function measureSvgPage({paths,timeoutMs,fragments=false,selector='[data-s
   }
   await wait(document.fonts.ready);
   const round=n=>Math.round(n*10000)/10000,family=s=>s.split(',')[0].trim().replace(/^["']|["']$/g,'');
-  const fontCheck=async name=>{
-    if(fonts.has(name))return;
-    const faces=[...document.fonts].filter(f=>f.family.replace(/^["']|["']$/g,'')===name);let available=false;
-    if(faces.length){
-      try{await wait(document.fonts.load(`20px ${JSON.stringify(name)}`));available=faces.every(f=>f.status==='loaded');}catch{}
-    }else{
-      for(const localName of [name,...nativeAliases.filter(a=>a.family===name).map(a=>a.localName)]){
-        try{await wait(new FontFace('__svg_font_probe',`local(${JSON.stringify(localName)})`).load());available=true;break;}catch{}
-      }
-    }
-    fonts.set(name,{family:name,available,custom:faces.length>0});
+  const fontCheck=async({fontFamily:name,fontWeight:weight,fontStyle:style})=>{
+    const key=JSON.stringify([name,weight,style]);if(fontChecks.has(key))return;
+    const faces=[...document.fonts].filter(f=>f.family.replace(/^["']|["']$/g,'')===name),aliases=nativeAliases.filter(a=>a.family===name);let available=false;
+    try{
+      if(faces.length){await wait(document.fonts.load(`20px "${name.replaceAll('"','\\"')}"`));available=faces.every(f=>f.status==='loaded');}
+      else if(aliases.length){
+        const alias=aliases.find(a=>a.weight===weight&&a.style===style);
+        if(alias){await wait(new FontFace('__svg_font_probe',`local(${JSON.stringify(alias.localName)})`).load());available=true;
+          nativeMappings.set(key,{sourceFamily:name,sourceWeight:weight,nativeFamily:alias.nativeFamily,nativeLocalName:alias.localName,nativeBold:alias.nativeBold,nativeWeight:weight,approximate:false,path:alias.path,sha256:alias.sha256,version:alias.version,layoutCalibration:'unmeasured'});}
+      }else{await wait(new FontFace('__svg_font_probe',`local(${JSON.stringify(name)})`).load());available=true;}
+    }catch{}
+    fontChecks.set(key,available);
+    const prior=fonts.get(name);fonts.set(name,{family:name,available:available&&(prior?.available??true),custom:faces.length>0||Boolean(prior?.custom)});
   };
   for(const [slideIndex,root] of copies.entries()){
     const slot=fragments?slots.find(s=>s.path===root.dataset.sourcePath):null,slideRoot=fragments?root.closest(selector):null;
@@ -208,7 +210,7 @@ async function measureSvgPage({paths,timeoutMs,fragments=false,selector='[data-s
             const runs=[],walker=document.createTreeWalker(line,NodeFilter.SHOW_TEXT);let child;
             while((child=walker.nextNode())){let text=child.data.replace(/[\t\r\n ]+/g,' ');if(runs.at(-1)?.text.endsWith(' '))text=text.replace(/^ +/,'');if(text)runs.push({text,style:textStyle(child.parentElement)});}
             if(runs.length){runs[0].text=runs[0].text.trimStart();runs.at(-1).text=runs.at(-1).text.trimEnd();}
-            for(const run of runs)await fontCheck(run.style.fontFamily);
+            await fontCheck(lineStyle);for(const run of runs)await fontCheck(run.style);
             nodes.push({id:lineId,kind:'text',boxCssPx:lineBox,zOrder:nodes.length,content:{text:value,runs:runs.filter(r=>r.text)},style:lineStyle,sourceRef:{slideId:id,path:line.dataset.sourcePath??el.dataset.sourcePath},parentId});
             objects.push({nodeId:lineId,kind:'text',boxCssPx:lineBox,lines:[{text:value,...lineBox}],baseline,baselineMethod:'SVG getStartPositionOfChar',lineAdvance:null});
           }
@@ -226,7 +228,7 @@ async function measureSvgPage({paths,timeoutMs,fragments=false,selector='[data-s
         if(solidOutline){const outline={color:s.stroke,width:parseFloat(s.strokeWidth)*m.a};style.outline=outline;for(const run of runs)run.style.outline=outline;}
         if(stretchedText||scaledText)for(const run of runs){run.style.letterSpacing=style.letterSpacing;if(scaledText)run.style.fontSize=style.fontSize;}
         if(runs.length){runs[0].text=runs[0].text.trimStart();runs.at(-1).text=runs.at(-1).text.trimEnd();}
-        for(const run of runs){await fontCheck(run.style.fontFamily);if(run.style.color.includes('url('))issue('SVG 글자의 그라데이션 색은 아직 지원하지 않습니다.',id,nodeId);}
+        await fontCheck(style);for(const run of runs){await fontCheck(run.style);if(run.style.color.includes('url('))issue('SVG 글자의 그라데이션 색은 아직 지원하지 않습니다.',id,nodeId);}
         content={text,runs:runs.filter(r=>r.text)};
         const baseline=point(m,el.getStartPositionOfChar(0).x,el.getStartPositionOfChar(0).y).y;
         measurement={lines:[{text,...b}],baseline,baselineMethod:'SVG getStartPositionOfChar',lineAdvance:null};
@@ -300,18 +302,18 @@ async function measureSvgPage({paths,timeoutMs,fragments=false,selector='[data-s
     measurements.push({slideId:id,referenceSize:{width:Math.round(width*renderScale),height:Math.round(height*renderScale)},renderScale,sourceTransformScale:1,layoutStable:false,fontsReady:[...fonts.values()].every(f=>f.available),assetsReady:true,objects});
   }
   const layoutSnapshot=[...document.querySelectorAll('[data-measured-svg], [data-measured-svg] *')].map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height];});
-  return {slides,measurements,diagnostics,layoutSnapshot,fonts:[...fonts.values()]};
+  return {slides,measurements,diagnostics,layoutSnapshot,fonts:[...fonts.values()],fontMappings:[...nativeMappings.values()]};
 }
 
 export async function measureSvgFragments(session,{selector,timeoutMs,slots}){
   const paths=await session.page.evaluate(paths=>[...document.querySelectorAll('svg')].filter(el=>paths.includes(el.dataset.sourcePath)&&el.querySelector('text,image')).map(el=>el.dataset.sourcePath),slots.map(s=>s.path));
-  if(!paths.length)return {fragments:[],diagnostics:[],fonts:[]};
-  const measured=await session.page.evaluate(measureSvgPage,{paths,timeoutMs,fragments:true,selector,slots,nativeAliases:installedNativeAliases()});
-  return {fragments:measured.slides.map((slide,i)=>({slideId:slide.id,svgPath:slide.svgPath,nodes:slide.nodes,objects:measured.measurements[i].objects})),diagnostics:measured.diagnostics,fonts:measured.fonts};
+  if(!paths.length)return {fragments:[],diagnostics:[],fonts:[],fontMappings:[]};
+  const measured=await session.page.evaluate(measureSvgPage,{paths,timeoutMs,fragments:true,selector,slots,nativeAliases:installedNativeFaceAliases()});
+  return {fragments:measured.slides.map((slide,i)=>({slideId:slide.id,svgPath:slide.svgPath,nodes:slide.nodes,objects:measured.measurements[i].objects})),diagnostics:measured.diagnostics,fonts:measured.fonts,fontMappings:measured.fontMappings};
 }
 
 export async function measureSvgInput(input,runtime,session,result){
-  const measured=await session.page.evaluate(measureSvgPage,{paths:input.svgRootPaths,timeoutMs:runtime.timeoutMs,nativeAliases:installedNativeAliases()});
+  const measured=await session.page.evaluate(measureSvgPage,{paths:input.svgRootPaths,timeoutMs:runtime.timeoutMs,nativeAliases:installedNativeFaceAliases()});
   await new Promise(resolve=>setTimeout(resolve,60));
   const after=await session.page.evaluate(()=>[...document.querySelectorAll('[data-measured-svg], [data-measured-svg] *')].map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height];}));
   const layoutStable=JSON.stringify(after)===JSON.stringify(measured.layoutSnapshot);
@@ -319,7 +321,7 @@ export async function measureSvgInput(input,runtime,session,result){
   if(!layoutStable)measured.diagnostics.push(diagnostic('RENDER_INCOMPLETE','시간 간격을 둔 검사에서 SVG 배치가 바뀌었습니다.'));
   result.diagnostics.push(...measured.diagnostics);result.measurements=measured.measurements;result.environment.fonts=measured.fonts;
   const mappings=identifyFontMappings(input),available=await session.page.evaluate(async names=>{const ok=[];for(const name of names){try{await new FontFace('__native_probe',`local("${name}")`).load();ok.push(name);}catch{}}return ok;},[...new Set(mappings.map(m=>m.nativeLocalName))]);
-  result.environment.fontMappings=mappings.filter(m=>available.includes(m.nativeLocalName));
+  result.environment.fontMappings=[...mappings.filter(m=>available.includes(m.nativeLocalName)),...measured.fontMappings];
   result.environment.inputProfile='svg-slides-v1';result.environment.slideDetection='outer SVG viewBox at least 300 by 200 units';
   result.model={version:1,sourceDigest:input.source.sha256,slides:measured.slides,assets:[...input.assets]};
   for(const slide of result.model.slides)for(const n of slide.nodes)if(n.content.inlineSvg){const asset=resolveAsset(`data:image/svg+xml;base64,${Buffer.from(n.content.inlineSvg).toString('base64')}`);if(!result.model.assets.some(a=>a.id===asset.id))result.model.assets.push(asset);n.content={assetId:asset.id,artworkOnly:true};}

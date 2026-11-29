@@ -222,7 +222,13 @@ export async function observePaginationDocument({session,selector,viewport,timeo
       if(JSON.stringify(current)!==firstState)throw new Error('문서 타일 관측 중 원본 범위 또는 표시 상태가 바뀌었습니다.');
       return current;
     };
-    const tiles=await beforeDeadline(()=>captureDocumentTiles({page:session.page,rect:{x:first.root.x+first.viewport.scrollX,y:first.root.y+first.viewport.scrollY,width:first.root.width,height:first.root.height},viewport,readState:readVerifiedState,timeoutMs:Math.max(1,deadline-Date.now())}));
+    let tiles;
+    try{tiles=await beforeDeadline(()=>captureDocumentTiles({page:session.page,rect:{x:first.root.x+first.viewport.scrollX,y:first.root.y+first.viewport.scrollY,width:first.root.width,height:first.root.height},viewport,readState:readVerifiedState,timeoutMs:Math.max(1,deadline-Date.now())}));}
+    catch(error){
+      if(!timedOut&&error?.code==='PAGINATION_UNSUPPORTED'&&['PAGINATION_TILE_SCREENSHOT_TIMEOUT','PAGINATION_TILE_SCREENSHOT_FAILED','PAGINATION_TILE_INVALID_PNG'].includes(error.reasonKey))
+        return {status:'unsupported',diagnostics:[{severity:'error',code:'PAGINATION_UNSUPPORTED',reasonKey:error.reasonKey,message:'문서 타일을 확인하지 못했습니다.'}]};
+      throw error;
+    }
     const nativeTables=first.tables.length?await beforeDeadline(()=>session.page.evaluate(measurePage,{selector,profile:'static-slides-v1',timeoutMs:Math.max(1,deadline-Date.now()),sourceHadScripts:false,tablesOnly:true})):null;
     const after=await beforeDeadline(()=>session.page.evaluate(readSnapshot,{selector}));
     if(after.error)return unsupported(after.error);

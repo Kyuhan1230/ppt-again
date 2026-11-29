@@ -76,7 +76,7 @@ export function writePptxLine(node,box,{slide,pptx,inches,paint,pointScale,profi
   const horizontal=b.w>=b.h,t=st.strokeWidth||Math.min(b.w,b.h)||1;
   if(st.svgGeometry&&st.endpoints){
     const {start,end}=st.endpoints;
-    slide.addShape(pptx.ShapeType.line,{...box,x:inches(Math.min(start.x,end.x)),y:inches(Math.min(start.y,end.y)),w:inches(Math.abs(end.x-start.x)),h:inches(Math.abs(end.y-start.y)),flipH:end.x<start.x,flipV:end.y<start.y,line:{...paint(st.stroke,st.opacity),width:st.strokeWidth*pointScale}});
+    slide.addShape(pptx.ShapeType.line,{...box,x:inches(Math.min(start.x,end.x)),y:inches(Math.min(start.y,end.y)),w:inches(Math.abs(end.x-start.x)),h:inches(Math.abs(end.y-start.y)),flipH:end.x<start.x,flipV:end.y<start.y,line:{...paint(st.stroke,st.opacity),width:st.strokeWidth*pointScale,dashType:st.dash?'dash':'solid',beginArrowType:st.beginArrowType,endArrowType:st.endArrowType}});
     profile.lineRepresentations.strokes++;
   }else if(st.linePaint?.kind==='bar'){
     const {thickness,horizontal:barHorizontal}=st.linePaint;
@@ -99,6 +99,6 @@ export function writePptxImage(node,box,{slide,pptx,source,measured,inches,paint
     const fullWidth=crop?box.w/(1-(crop.left+crop.right)/100000):box.w,fullHeight=crop?box.h/(1-(crop.top+crop.bottom)/100000):box.h;
     const sizing=crop?{type:'crop',x:fullWidth*crop.left/100000,y:fullHeight*crop.top/100000,w:box.w,h:box.h}:undefined;
     slide.addImage({...box,w:fullWidth,h:fullHeight,sizing,data:assetDataUrl(asset),rounding:node.content.rounding===true,transparency:(1-(st.opacity??1))*100});
-    if(asset.mime==='image/svg+xml'&&!node.content.artworkOnly)diagnostics.push(diagnostic('UNSUPPORTED_OBJECT','SVG는 그림 객체입니다. 내부 글자와 경로를 개별 편집할 수 없습니다.',{slideId:source.id,nodeId:node.id,sourceRef:node.sourceRef},'warning'));
+    if(asset.mime==='image/svg+xml'&&!node.content.artworkOnly&&node.content.preservedNative?.kind!=='gradientEllipse')diagnostics.push(diagnostic('UNSUPPORTED_OBJECT','SVG는 그림 객체입니다. 내부 글자와 경로를 개별 편집할 수 없습니다.',{slideId:source.id,nodeId:node.id,sourceRef:node.sourceRef},'warning'));
   }
 }

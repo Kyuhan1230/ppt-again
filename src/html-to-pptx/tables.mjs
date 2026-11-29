@@ -47,6 +47,7 @@ export function validateTable(content){
     }
     check(typeof cell.text==='string',`${p}.text`,'Expected current cell text');
     const runs=cell.runs;check(Array.isArray(runs)&&runs.every(run=>record(run)&&typeof run.text==='string'&&record(run.style)),`${p}.runs`,'Expected text runs');
+    if(cell.latinLineBreak!==undefined)check(typeof cell.latinLineBreak==='boolean'&&!cell.paragraphs,`${p}.latinLineBreak`,'Invalid original line break');
     if(Array.isArray(runs))check(runs.map(run=>run?.text??'').join('')===cell.text,`${p}.runs`,'Text runs do not match current cell text');
     if(cell.paragraphs!==undefined){
       const paragraphs=cell.paragraphs;
@@ -66,6 +67,7 @@ export function validateTable(content){
           if(para.bullet!==undefined)check(validParagraphBullet(para.bullet),`${pp}.bullet`,'Invalid paragraph bullet');
           if(para.sourceSpacing!==undefined)check(validSourceSpacing(para.sourceSpacing),`${pp}.sourceSpacing`,'Invalid source spacing');
           if(para.sourceEnd!==undefined)check(validSourceEnd(para.sourceEnd),`${pp}.sourceEnd`,'Invalid paragraph end formatting');
+          if(para.latinLineBreak!==undefined)check(typeof para.latinLineBreak==='boolean',`${pp}.latinLineBreak`,'Invalid original line break');
         }
         if(paragraphs.every(para=>record(para)&&Array.isArray(para.runs)))check(paragraphs.map(para=>para.runs.map(r=>r?.text??'').join('')).join('\n')===cell.text,`${p}.paragraphs`,'Paragraphs do not match text');
       }

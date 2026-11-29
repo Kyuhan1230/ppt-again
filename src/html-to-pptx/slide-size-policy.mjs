@@ -1,4 +1,5 @@
 import {canvasSize,sameCanvasAspect,EMU_PER_CSS_PX,EMU_PER_POINT,MIN_SLIDE_EMU,MAX_SLIDE_EMU} from './canvas.mjs';
+import {prepareNativeResize,finishNativeResize} from './native-size-normalization.mjs';
 
 // Work on a copy: measurements and captures still describe the source rendering.
 export function normalizeSlideSizes(model,measurements,policy={mode:'contain'}){
@@ -17,7 +18,7 @@ export function normalizeSlideSizes(model,measurements,policy={mode:'contain'}){
   const width=custom?size.width/EMU_PER_CSS_PX:first.widthCssPx,height=custom?size.height/EMU_PER_CSS_PX:original?width*original.height/original.width:first.heightCssPx;
   const oldPointScale=original?EMU_PER_CSS_PX/EMU_PER_POINT:canvasSize(model).width/model.slides[0].widthCssPx/EMU_PER_POINT,newPointScale=size.width/width/EMU_PER_POINT;
   const report={mode:'contain',targetWidthEmu:size.width,targetHeightEmu:size.height,marginColor:policy.marginColor??'#ffffff',source:custom?'custom':original?'original':'first-slide',...(originalAspectMismatch?{originalAspectMismatch:true}:{}),slides:[]};
-  const boxes=new WeakSet(),styles=new WeakSet(),paragraphs=new WeakSet();
+  const boxes=new WeakSet(),styles=new WeakSet(),paragraphs=new WeakSet(),normalizationWarnings=[];
   const number=(obj,key,s)=>{if(typeof obj?.[key]==='number'&&Number.isFinite(obj[key]))obj[key]*=s;};
   const length=(obj,key,s)=>{const v=obj?.[key];if(typeof v==='number')obj[key]=v*s;else if(typeof v==='string'&&/^-?\d+(?:\.\d+)?px$/.test(v))obj[key]=`${parseFloat(v)*s}px`;};
   const box=(b,s,x,y)=>{if(!b||boxes.has(b))return;boxes.add(b);number(b,'x',s);number(b,'y',s);if(Number.isFinite(b.x))b.x+=x;if(Number.isFinite(b.y))b.y+=y;number(b,'w',s);number(b,'h',s);};
@@ -42,7 +43,11 @@ export function normalizeSlideSizes(model,measurements,policy={mode:'contain'}){
     report.slides.push({slideId:slide.id,sourceWidth:sw,sourceHeight:sh,scale:s,physicalScale:s*newPointScale/(EMU_PER_CSS_PX/EMU_PER_POINT),offsetX:x,offsetY:y,offsetXEmu:Math.round(x*newPointScale*EMU_PER_POINT),offsetYEmu:Math.round(y*newPointScale*EMU_PER_POINT)});
     if(slide.background?.capture)slide.background.capture={...slide.background.capture,renderScale:slide.background.capture.renderScale/s};
     if(x>1e-8||y>1e-8){slide.fitBackground={boxCssPx:{x,y,w:sw*s,h:sh*s},background:slide.background};slide.background={color:report.marginColor};}
-    for(const node of slide.nodes){box(node.boxCssPx,s,x,y);style(node.style,s,x,y);
+    for(const node of slide.nodes){
+      const nativeResize=prepareNativeResize(node,deck.assets,s,physical);
+      box(node.boxCssPx,s,x,y);style(node.style,s,x,y);
+      finishNativeResize(node,deck.assets,nativeResize,s,physical);
+      if(nativeResize?.kind==='equation'&&physical!==1)normalizationWarnings.push({slideId:slide.id,nodeId:node.id,code:'PPTX_EQUATION_SIZE_APPROXIMATED'});
       for(const run of node.content.runs??[])style(run.style,s,0,0);
       for(const p of node.content.paragraphs??[])para(p,s,physical);
       for(const key of ['columnWidthsCssPx','rowHeightsCssPx'])if(node.content[key])node.content[key]=node.content[key].map(v=>v*s);
@@ -54,5 +59,5 @@ export function normalizeSlideSizes(model,measurements,policy={mode:'contain'}){
     slide.widthCssPx=width;slide.heightCssPx=height;
   }
   if(custom||original)deck.pptxSizeEmu=size;
-  return {model:deck,measurements:measured,sizePolicy:report};
+  return {model:deck,measurements:measured,sizePolicy:report,...(normalizationWarnings.length?{normalizationWarnings}:{})};
 }

@@ -8,7 +8,7 @@ export function validPresetVector(v){
   if(!v||typeof v!=='object'||Array.isArray(v))return false;
   const keys=['shape','width','height','angle','fill','stroke','strokeWidth','adj1','adj2','gradient','flipV'];
   if(Object.keys(v).some(k=>!keys.includes(k)))return false;
-  if(!['ellipse','downArrow','rightArrow','bentArrow','triangle'].includes(v.shape))return false;
+  if(!['ellipse','downArrow','rightArrow','bentArrow','triangle','leftBrace','leftBracket'].includes(v.shape))return false;
   if(v.flipV!==undefined&&(v.flipV!==true||v.shape!=='bentArrow'))return false;
   if(![v.width,v.height].every(x=>Number.isFinite(x)&&x>=0.00001&&x<=100000))return false;
   if(!Number.isFinite(v.angle)||Math.abs(v.angle)>=360||!Number.isFinite(v.strokeWidth)||v.strokeWidth<0||v.strokeWidth>1024)return false;
@@ -18,6 +18,7 @@ export function validPresetVector(v){
   }else if(typeof v.fill!=='string'||!/^(?:none|#[0-9a-f]{6})$/i.test(v.fill)||v.gradient!==undefined)return false;
   if(!Number.isSafeInteger(v.adj1)||v.adj1<0||v.adj1>100000||!Number.isSafeInteger(v.adj2)||v.adj2<0||v.adj2>2147483647)return false;
   if(v.shape==='bentArrow'&&(v.adj1!==25000||v.adj2!==25000))return false;
+  if(['leftBrace','leftBracket'].includes(v.shape)&&(v.adj1!==8333||v.adj2!==50000||v.fill!=='none'))return false;
   if(v.adj2>100000*(v.shape==='rightArrow'?v.width:v.height)/Math.min(v.width,v.height))return false;
   const a=v.angle*Math.PI/180,c=Math.abs(Math.cos(a)),s=Math.abs(Math.sin(a));
   return [v.width*c+v.height*s+v.strokeWidth,v.width*s+v.height*c+v.strokeWidth].every(x=>Number.isFinite(x)&&x>0&&x<=100000);
@@ -28,7 +29,14 @@ export function presetVectorMarkup(v){
   const a=v.angle*Math.PI/180,c=Math.abs(Math.cos(a)),s=Math.abs(Math.sin(a));
   const width=v.width*c+v.height*s+v.strokeWidth,height=v.width*s+v.height*c+v.strokeWidth;
   const n=x=>String(Number(x.toFixed(10)));
-  const shape=v.shape==='ellipse'?`<ellipse cx="0" cy="0" rx="${n(v.width/2)}" ry="${n(v.height/2)}"/>`:v.shape==='triangle'?`<path d="M ${n(v.width/2)} 0 L ${n(-v.width/2)} ${n(-v.height/2)} L ${n(-v.width/2)} ${n(v.height/2)} Z"/>`:v.shape==='bentArrow'?(()=>{
+  const shape=v.shape==='ellipse'?`<ellipse cx="0" cy="0" rx="${n(v.width/2)}" ry="${n(v.height/2)}"/>`:v.shape==='triangle'?`<path d="M ${n(v.width/2)} 0 L ${n(-v.width/2)} ${n(-v.height/2)} L ${n(-v.width/2)} ${n(v.height/2)} Z"/>`:['leftBrace','leftBracket'].includes(v.shape)?(()=>{
+    // DrawingML default preset geometry: two/three quarter-ellipses with
+    // radii based on the shorter side and the default 8333 adjustment.
+    const w=v.width,h=v.height,y=Math.min(w,h)*8333/100000,x=q=>n(q-w/2),yy=q=>n(q-h/2);
+    return v.shape==='leftBracket'
+      ?`<path d="M ${x(w)} ${yy(h)} A ${n(w)} ${n(y)} 0 0 1 ${x(0)} ${yy(h-y)} L ${x(0)} ${yy(y)} A ${n(w)} ${n(y)} 0 0 1 ${x(w)} ${yy(0)}"/>`
+      :`<path d="M ${x(w)} ${yy(h)} A ${n(w/2)} ${n(y)} 0 0 1 ${x(w/2)} ${yy(h-y)} L ${x(w/2)} ${yy(h/2+y)} A ${n(w/2)} ${n(y)} 0 0 0 ${x(0)} ${yy(h/2)} A ${n(w/2)} ${n(y)} 0 0 0 ${x(w/2)} ${yy(h/2-y)} L ${x(w/2)} ${yy(y)} A ${n(w/2)} ${n(y)} 0 0 1 ${x(w)} ${yy(0)}"/>`;
+  })():v.shape==='bentArrow'?(()=>{
     // ECMA preset defaults: adj1=adj2=adj3=25000; adj4=43750.
     const w=v.width,h=v.height,ss=Math.min(w,h),th=ss*.25,aw=ss*.25,dh=aw-th/2,ah=ss*.25;
     const bd=Math.min(ss*.4375,w-ah,h-dh),inner=Math.max(bd-th,0),x3=th+inner,x4=w-ah,y3=dh+th,y4=y3+dh,y5=dh+bd,y6=y3+inner;
@@ -100,14 +108,15 @@ export function validInlinePresetVector(root){
   if(shape.tagName==='ellipse')return allowed(shape,['cx','cy','rx','ry'])&&['cx','cy','rx','ry'].every(k=>scalar(attr(shape,k)))&&Number(attr(shape,'rx'))>0&&Number(attr(shape,'ry'))>0;
   if(shape.tagName!=='path'||!allowed(shape,['d']))return false;
   const d=attr(shape,'d')??'',tokens=d.trim().split(/[ ,]+/);
-  if(tokens.length<10||tokens.length>194||tokens[0]!=='M'||tokens.at(-1)!=='Z')return false;
+  if(tokens.length<6||tokens.length>194||tokens[0]!=='M')return false;
   if(!scalar(tokens[1])||!scalar(tokens[2]))return false;
-  for(let i=3;i<tokens.length-1;){
+  const end=tokens.at(-1)==='Z'?tokens.length-1:tokens.length;
+  for(let i=3;i<end;){
     if(tokens[i]==='L'){if(!scalar(tokens[i+1])||!scalar(tokens[i+2]))return false;i+=3;}
     else if(tokens[i]==='A'){
       if(![tokens[i+1],tokens[i+2],tokens[i+3],tokens[i+6],tokens[i+7]].every(scalar)||Number(tokens[i+1])<=0||Number(tokens[i+2])<=0||!['0','1'].includes(tokens[i+4])||!['0','1'].includes(tokens[i+5]))return false;i+=8;
     }else return false;
-    if(i>tokens.length-1)return false;
+    if(i>end)return false;
   }
   return true;
 }

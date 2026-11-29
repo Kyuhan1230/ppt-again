@@ -24,6 +24,18 @@ test('available HTML without preview is described as a rendering failure, not in
  const result=messages({...job,status:'analyzed',slides:[{previewUrl:null}],slideCount:1,exportAvailable:true});
  assert.match(result.status,/미리보기 렌더링만 실패/);assert.match(result.empty,/HTML은 다운로드할 수/);assert.doesNotMatch(result.status,/입력 분석 중단/);
 });
+test('intentional PPTX preview omission is not described as a renderer failure',()=>{
+ const result=messages({...job,status:'analyzed',slides:[{previewUrl:null}],slideCount:1,exportAvailable:true,diagnostics:[{code:'PPTX_PREVIEW_UNAVAILABLE',reasonKey:'PPTX_PREVIEW_SKIPPED_SIZE',severity:'warning'}]});
+ assert.match(result.status,/미리보기.*생략/);assert.match(result.empty,/미리보기.*생략/);assert.doesNotMatch(result.status,/실패/);assert.match(result.empty,/HTML/);
+ const replaced=messages({...job,status:'analyzed',slides:[{previewUrl:null}],slideCount:1,exportAvailable:true,diagnostics:[{code:'PPTX_PREVIEW_UNAVAILABLE',reasonKey:'PPTX_PREVIEW_SKIPPED_SIZE',severity:'warning'},{code:'PPTX_OBJECT_PLACEHOLDER',severity:'warning'}]});
+ assert.match(replaced.status,/일부 객체/);assert.match(replaced.status,/미리보기.*생략/);assert.doesNotMatch(replaced.status,/실패/);
+});
+test('intentional large HTML preview omission explains that conversion remains available',()=>{
+ const result=messages({...job,sourceType:'html',status:'analyzed',slides:[{previewUrl:null}],slideCount:51,exportAvailable:true,diagnostics:[{code:'HTML_PREVIEW_UNAVAILABLE',severity:'warning'}]});
+ assert.match(result.status,/미리보기.*생략/);assert.match(result.empty,/미리보기.*생략/);assert.doesNotMatch(result.empty,/원본 PowerPoint/);
+ const failed=messages({...job,sourceType:'html',slides:[{previewUrl:null}],slideCount:51,diagnostics:[{code:'HTML_PREVIEW_UNAVAILABLE',severity:'warning'},{code:'UNSUPPORTED_OBJECT',severity:'error'}]});
+ assert.match(failed.empty,/진단/);assert.doesNotMatch(failed.empty,/변환한 PPT/);
+});
 test('partial PPTX export reports replaced objects even when the preview is unavailable',()=>{
  const result=messages({...job,status:'analyzed',slides:[{previewUrl:null}],slideCount:1,exportAvailable:true,diagnostics:[{code:'PPTX_OBJECT_PLACEHOLDER',severity:'warning'}]});
  assert.match(result.status,/일부 객체/);assert.match(result.status,/미리보기/);assert.doesNotMatch(result.status,/렌더링만 실패/);

@@ -50,9 +50,10 @@ function fixture(){
 }
 function assertDiverseResult(result){
  assert.equal(result.status,'parsed',JSON.stringify(result.diagnostics));assert.equal(result.model.slides.length,15);
- const nodes=result.model.slides.flatMap(s=>s.nodes),warnings=result.diagnostics.filter(d=>d.reasonKey==='PPTX_CHART_IMAGE_FALLBACK');
- assert.equal(nodes.filter(n=>n.kind==='chart').length,5);assert.equal(warnings.length,11);
- for(const id of ['gantt-1904','scatter','bubble','combo','doughnut','radar','area','stacked','percent-stacked','rounded-inventory','date-shortage'])assert.ok(warnings.some(w=>w.objectName===id),id);
+ const nodes=result.model.slides.flatMap(s=>s.nodes),warnings=result.diagnostics.filter(d=>['PPTX_CHART_IMAGE_FALLBACK','PPTX_CHART_NATIVE_PRESERVED'].includes(d.reasonKey));
+ assert.equal(nodes.filter(n=>n.kind==='chart').length,7);assert.equal(warnings.length,9);
+ for(const id of ['gantt-1904','scatter','bubble','combo','doughnut','radar','area','stacked','percent-stacked'])assert.ok(warnings.some(w=>w.objectName===id),id);
+ for(const id of ['rounded-inventory','date-shortage'])assert.ok(nodes.some(n=>n.id===id&&n.kind==='chart'),id);
  assert.equal(result.model.slides[1].nodes.filter(n=>n.kind==='chart').length,2);
  assert.ok(result.model.slides[2].nodes.some(n=>n.kind==='table'&&n.id==='gantt-table'));
  assert.equal(exportHtml(result.model).status,'generated');

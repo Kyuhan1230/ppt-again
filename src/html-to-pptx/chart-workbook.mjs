@@ -10,6 +10,14 @@ const check=(condition,message,code)=>{if(!condition)reject(message,code);};
 const integer=value=>typeof value==='string'&&/^(?:0|[1-9]\d*)$/.test(value)&&Number.isSafeInteger(Number(value));
 const address=value=>{const m=/^([A-Z]{1,3})([1-9]\d{0,6})$/.exec(value??'');if(!m)return null;const col=[...m[1]].reduce((n,c)=>n*26+c.charCodeAt(0)-64,0),row=Number(m[2]);return col<=16384&&row<=1048576?{row,col}:null;};
 
+// Excel can change a numeric value with more than 15 significant decimal
+// digits when its data sheet is edited or saved. Inspect the original text,
+// before converting it to a JavaScript number.
+export function hasExcelPrecisionRisk(value){
+ const mantissa=value.trim().replace(/^[+-]/,'').split(/[eE]/)[0];
+ return mantissa.replace('.','').replace(/^0+/,'').replace(/0+$/,'').length>15;
+}
+
 // Read values only. Neither OOXML formulas nor workbook code are evaluated.
 // A caller caches this result by the validated XLSX part path; every first read
 // must receive the same budget already charged for the outer PPTX package.
@@ -79,7 +87,7 @@ export function readChartWorkbook(bytes,{budget}={}){
       if(kind==='worksheet'){check(!sheetPaths.has(item.path),'시트 관계가 중복됩니다.');sheetPaths.add(item.path);}
     }
     check(sharedPaths.length<=1,'공유 문자열 부분이 중복됩니다.');
-    let stringUnits=0,cellCount=0;
+    let stringUnits=0,cellCount=0,numericPrecisionRisk=false;
     const textValue=node=>{
       check(node.namespaceURI===S&&['si','is'].includes(node.localName),'잘못된 워크북 문자열입니다.');let value='';
       for(const child of elements(node)){
@@ -135,7 +143,7 @@ export function readChartWorkbook(bytes,{budget}={}){
           else{
             check(!elements(children[0]).length,'셀 값 안에 요소를 넣을 수 없습니다.');const raw=children[0].textContent.trim();
             if(kind==='s'){check(integer(raw)&&Number(raw)<shared.length,'공유 문자열 참조가 범위를 벗어났습니다.');value=shared[Number(raw)];}
-            else{check(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?$/.test(raw)&&Number.isFinite(Number(raw)),'빈 값 또는 유한하지 않은 수치 셀입니다.');value=Number(raw);}
+            else{check(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?$/.test(raw)&&Number.isFinite(Number(raw)),'빈 값 또는 유한하지 않은 수치 셀입니다.');numericPrecisionRisk||=hasExcelPrecisionRisk(raw);value=Number(raw);}
           }
           values.set(ref,value);
         }
@@ -144,6 +152,6 @@ export function readChartWorkbook(bytes,{budget}={}){
     }
     check(sheets.length>0&&selectedPaths.size===sheetPaths.size,'시트 목록과 실제 워크시트 관계가 다릅니다.');
     for(const name of Object.keys(parts))if(!name.endsWith('/'))check(used.has(name),'차트에 필요한 범위를 벗어난 워크북 부분이 있습니다.','UNSUPPORTED_OBJECT');
-    return {sheets,cells,diagnostics:[]};
+    return {sheets,cells,numericPrecisionRisk,diagnostics:[]};
   }catch(error){return {sheets:[],cells:new Map(),diagnostics:[{code:error.code??'INPUT_INVALID',severity:'error',slideId:null,nodeId:null,sourceRef:null,message:error.message}]};}
 }

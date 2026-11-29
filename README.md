@@ -58,7 +58,7 @@ npm start
 
 브라우저에서 `http://127.0.0.1:42337`을 엽니다. 종료할 때는 실행한 터미널에서 `Ctrl+C`를 누릅니다. 다른 프로그램이 포트를 사용하면 종료한 뒤 다시 실행하세요.
 
-변환 오류와 서버 시작 오류는 `.local/logs/errors-YYYY-MM-DD.log`에 기록합니다. 파일의 날짜는 UTC 기준입니다. 로그 확인과 Windows 감시 오류 점검 방법은 [오류 로그와 Windows 자원 감시](docs/error-log-handoff.md)를 참고하세요.
+분석과 변환의 결과·원인은 `.local/logs/conversions-YYYY-MM-DD.log`에 자동 기록하며, 오류는 `.local/logs/errors-YYYY-MM-DD.log`에도 기록합니다. 날짜는 UTC 기준입니다. 화면의 **변환 기록 내려받기**로 현재 작업의 결과와 장표별 안내를 볼 수도 있습니다. 문서 본문과 차트 값은 자동 기록에 포함하지 않습니다. 자세한 내용은 [오류 로그와 Windows 자원 감시](docs/error-log-handoff.md)를 참고하세요.
 
 ## 웹 화면에서 사용하기
 
@@ -96,6 +96,8 @@ Remove-Item Env:PPT_AGAIN_OFFICE_TEST
 
 이 검사는 가상 파일을 사용합니다. 회사 보고서 전체의 변환 품질을 보증하는 검사는 아닙니다.
 
+실제 PPTX 폴더를 로컬에서 반복 검사하려면 [로컬 PPTX 반복 검증](docs/pptx-corpus-validation.md)을 참고하세요.
+
 ## 명령어로 변환하기
 
 위의 `npm ci`를 실행한 뒤 터미널이나 AI 에이전트에서 실행합니다. 명령어 이름은 `ppt-again`입니다. 기존 `slidehandoff` 명령어도 계속 사용할 수 있습니다. 변환을 위해 서버를 실행하거나 별도의 AI API 키를 설정할 필요는 없습니다. HTML 수정은 사용하는 AI 에이전트가 수행합니다.
@@ -109,23 +111,37 @@ npx --no-install ppt-again --help
 
 `--assets`에는 HTML에서 상대 경로로 참조하는 이미지·CSS·글꼴이 들어 있는 폴더를 지정합니다. 해당 폴더는 파일과 하위 폴더를 합쳐 최대 1,024개 항목까지 읽습니다. 지원되는 정적 TTF·WOFF2만 글꼴 포함 대상입니다. 기존 출력 파일은 덮어쓰지 않습니다. `--json`은 표준 출력에 결과 객체 하나를 내보내며 종료 코드는 성공 0, 변환 실패 1, 사용법 오류 2입니다. 원본 스크립트는 실행하지 않고 외부 자산은 내려받지 않습니다. 복잡한 내용은 변환이 거부될 수 있습니다.
 
-표식이 없는 HTML은 후보부터 확인합니다. `candidates.json`의 `choices`에서 변환 가능한 항목의 `id`를 선택한 뒤 변환할 때 같은 입력·자산·화면 크기를 사용합니다.
+장표 표식이 없는 HTML은 후보를 조사하고, 출력된 후보 ID를 사용해 선택할 수 있습니다. 두 명령에 같은 HTML과 자산·화면 크기를 사용해야 합니다.
 
 ```sh
-npx --no-install ppt-again inspect report.html --viewport 1280x960 --output candidates.json
-npx --no-install ppt-again convert report.html --viewport 1280x960 --inspection candidates.json --region "선택한 후보 ID" --output selected.pptx
+npx --no-install ppt-again inspect page.html --viewport 1280x720 --output regions.json --json
+npx --no-install ppt-again convert page.html --viewport 1280x720 --inspection regions.json --region <후보ID> --output selected.pptx --json
+npx --no-install ppt-again convert page.html --scope document --page-mode paginate --output pages.pptx --json
+npx --no-install ppt-again convert slides.html --slide-size 16:9 --margin-color '#ffffff' --output widescreen.pptx --json
 ```
 
-문서 전체를 범위로 쓸 때는 장수를 명시합니다. 선택자, 저장된 후보, 문서 전체 지정 중 하나를 사용합니다.
+`--scope document --page-mode single`은 문서 전체를 한 장으로 변환합니다. `paginate`는 안전한 경계에서 문서를 여러 장으로 나누며 기본 크기는 16:9입니다. PPT 크기는 `auto`, `16:9`, `4:3`, 또는 인치 단위의 `10x7.5`처럼 각 변이 1~56인 직접 지정 값을 쓸 수 있습니다. 내용 비율을 유지하고 가운데 배치합니다. 서로 다른 크기의 HTML 장표도 같은 PPT 크기에 맞춥니다. 자세한 조건은 [지원 범위](docs/supported-inputs.md#긴-html-문서-분할)를 확인하세요.
+
+HTML의 일부 장표만 변환 가능한 경우 `convert slides.html --output partial.pptx --partial --json`으로 안전하게 변환할 수 있는 장표만 저장할 수 있습니다. 결과의 `excludedSlideNumbers`와 `diagnostics`에 제외된 원래 장표 번호와 오류가 남습니다. 구조·안전성·데이터 오류는 부분 변환으로 우회할 수 없으며 문서 분할과 함께 사용할 수 없습니다. PPTX를 HTML로 읽을 때 근사 변환을 허용하는 기존 `--allow-partial`은 별도의 옵션입니다. 글꼴은 `--font-policy original|malgun-gothic|pretendard`로 선택합니다.
+
+PPT에서 만든 HTML에 보존된 차트의 숫자 원문은 다음 명령으로 확인할 수 있습니다. 첫 명령은 차트 번호를 나열하고, 두 번째 명령은 해당 차트의 Excel 값과 차트에 저장된 값을 문자열로 보여 줍니다.
 
 ```sh
-npx --no-install ppt-again convert report.html --scope document --page-mode single --output one-slide.pptx
-npx --no-install ppt-again convert report.html --scope document --page-mode paginate --slide-size 16:9 --output report.pptx --json
+npx --no-install ppt-again chart-inspect slides.html --json
+npx --no-install ppt-again chart-inspect slides.html --chart 1 --json
+npx --no-install ppt-again chart-edit slides.html --chart 1 --edits edits.json --output edited.html --json
 ```
 
-PPTX를 HTML로 바꿀 때 `--font-policy original|malgun-gothic|pretendard`로 글꼴을 고를 수 있습니다. `--allow-partial`은 읽을 수 없는 일반 객체를 표시 상자로 남기는 PPTX 가져오기 옵션입니다.
+`edits.json`에는 두 번째 명령의 `view.fingerprint`를 복사하고, 바꿀 셀과 숫자를 문자열로 적습니다. 지정하지 않은 셀은 변경하지 않습니다.
 
-`--slide-size`로 자동, 16:9, 4:3 또는 인치 단위의 `12x8` 같은 크기를 정합니다. HTML 장표마다 원래 크기가 다르면 하나의 PPT 크기에 비율을 유지해 맞춥니다. 긴 문서 분할은 크기를 지정하지 않으면 16:9를 사용합니다. 세부 조건은 [지원 범위](docs/supported-inputs.md#긴-html-문서-분할)를 확인하세요.
+```json
+{
+  "expectedFingerprint": "여기에 조사 결과의 fingerprint",
+  "edits": [{"sheet": "Sheet1", "cell": "B2", "value": "2.1234567890123456789"}]
+}
+```
+
+원본 차트나 미리보기가 달라졌거나 다른 차트와 같은 통합 문서를 공유하면 안전을 위해 수정을 중단합니다. 실제 숫자를 변경할 때는 새 차트 미리보기를 만들어야 하므로 Windows에서 사용할 수 있는 Microsoft PowerPoint가 필요합니다. 조회와 변경 없는 저장에는 PowerPoint가 필요하지 않습니다. 수정 결과는 새 HTML로 저장하며 원본 파일은 유지합니다.
 
 ## 지금 할 수 있는 일
 
@@ -143,6 +159,8 @@ PPTX를 HTML로 바꿀 때 `--font-policy original|malgun-gothic|pretendard`로 
 PPT에서 HTML을 만들고, 현재 HTML을 다시 PPT로 저장할 수 있습니다. 원래 PPT의 비율과 좌표를 기준으로 처리합니다. 모든 PPT와 웹페이지의 무손실 변환을 보장하지는 않습니다.
 
 HTML 발표 자료의 클릭 동작, 애니메이션, 실시간 계산은 PPT로 옮기지 않습니다. 임의 스크립트를 실행하지 않으며, 복잡한 SVG는 그림으로 남을 수 있습니다. 함께 제공한 지원 정적 TTF·WOFF2 글꼴은 PPT에 포함할 수 있습니다. 가변 글꼴과 모든 CSS 효과·테마·줄바꿈의 동일한 재현은 지원하지 않습니다. [지원 범위](docs/supported-inputs.md)를 확인해 주세요.
+
+스크립트로 장표를 넘기는 HTML에서 일부 `[data-slide]`가 화면에 숨겨져 있고 작성된 인쇄용 CSS가 모든 장표를 표시한다면, 인쇄용 배치를 사용하고 안내를 표시합니다. 스크립트는 실행하지 않으며, 인쇄용 배치가 화면과 다를 수 있으므로 변환 결과를 확인해 주세요.
 
 <details>
 <summary>다른 도구와 비교 (2026년 10월 30일 기준)</summary>

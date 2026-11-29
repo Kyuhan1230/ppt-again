@@ -3,7 +3,9 @@ import {diagnostic,validateModel} from './model.mjs';
 import {sha256} from './assets.mjs';
 import {verifiedBackgroundDataUrl,validateBackgroundCapture} from './background-assets.mjs';
 import {groupDiagnostics,applyFlatGroups} from './groups.mjs';
-import {applyTransitions} from './transitions.mjs';
+import {applyCompatibleTransitions} from './compatible-transitions.mjs';
+import {applyNativeGradientEllipses} from './native-gradient-ellipse.mjs';
+import {applyNativeTriangleArrows} from './native-triangle-arrows.mjs';
 import {applyNativePresetShapes} from './native-presets.mjs';
 import {canvasSize,EMU_PER_POINT} from './canvas.mjs';
 import {chartText} from './charts.mjs';
@@ -11,6 +13,9 @@ import {planFontEmbedding,embedPptxFonts} from './font-embedding.mjs';
 import {applyTextParagraphs} from './write-paragraphs.mjs';
 import {writePptxText,writePptxShape,writePptxLine,writePptxImage,writePptxTable,writePptxChart,writePptxBackgroundFill} from './pptx-object-writers.mjs';
 import {safeError} from './error-log.mjs';
+import {applyPreservedCharts} from './preserved-chart.mjs';
+import {applyNativeEquations,equationPreviewFromNode} from './native-equations.mjs';
+import {applyLineEffects} from './line-effects.mjs';
 
 function paint(value,opacity=1){
   if(!value||value==='transparent')return {color:'FFFFFF',transparency:100};
@@ -216,7 +221,32 @@ export async function exportPptx(measured,{fontEmbedding='off'}={}){
       }
       slide.addNotes('텍스트·도형은 편집 가능한 원생 객체입니다. 화면 1px 품질과 PowerPoint 편집 검증은 별도 관문입니다.');
     }
-    const raw=new Uint8Array(await pptx.write({outputType:'uint8array'}));let pptxBytes=applyTransitions(applyNativePresetShapes(applyFlatGroups(applyTextParagraphs(raw,measured.model,pointScale,paint,resolveTextFont),measured.model,objectMap,pointScale),measured.model,objectMap),measured.model);
+    const raw=new Uint8Array(await pptx.write({outputType:'uint8array'}));let pptxBytes=applyCompatibleTransitions(applyNativePresetShapes(applyFlatGroups(applyTextParagraphs(raw,measured.model,pointScale,paint,resolveTextFont),measured.model,objectMap,pointScale),measured.model,objectMap),measured.model);
+    pptxBytes=applyLineEffects(pptxBytes,measured.model,objectMap);
+    const triangles=[];
+    for(const source of measured.model.slides)for(const node of source.nodes){
+      if(!node.style?.triangleEnds)continue;
+      const matches=objectMap.filter(item=>item.sourceSlideId===source.id&&item.sourceNodeId===node.id);
+      if(matches.length!==1)throw new Error('화살표 선의 위치를 하나로 확인할 수 없습니다.');
+      triangles.push({pptSlideNumber:matches[0].pptSlideNumber,pptObjectId:matches[0].pptObjectId,node});
+    }
+    pptxBytes=applyNativeTriangleArrows(pptxBytes,triangles);
+    const charts=[],equations=[],gradients=[];
+    for(const source of measured.model.slides)for(const node of source.nodes){
+      const saved=node.content?.preservedNative;if(!saved)continue;
+      const matches=objectMap.filter(item=>item.sourceSlideId===source.id&&item.sourceNodeId===node.id);
+      if(node.kind!=='image'||matches.length!==1||!['chart','equation','gradientEllipse'].includes(saved.kind))throw new Error('보존된 차트·수식·도형의 그림을 하나로 확인할 수 없습니다.');
+      const item=matches[0];
+      if(saved.kind==='chart')charts.push({slideNumber:item.pptSlideNumber,objectId:item.pptObjectId,payload:saved.payload});
+      else if(saved.kind==='equation'){
+        const asset=measured.model.assets.find(a=>a.id===node.content.assetId);
+        equations.push({pptSlideNumber:item.pptSlideNumber,pptObjectId:item.pptObjectId,equation:saved.payload,preview:equationPreviewFromNode(node,asset)});
+      }else gradients.push({pptSlideNumber:item.pptSlideNumber,pptObjectId:item.pptObjectId,payload:saved.payload,node,asset:measured.model.assets.find(a=>a.id===node.content.assetId)});
+      item.support=saved.kind==='chart'?'native-chart':saved.kind==='equation'?'native-equation':'native-shape';
+    }
+    pptxBytes=applyPreservedCharts(pptxBytes,charts);
+    pptxBytes=applyNativeEquations(pptxBytes,equations);
+    pptxBytes=applyNativeGradientEllipses(pptxBytes,gradients,pointScale);
     if(fontPlan.faces.length){
       try{pptxBytes=embedPptxFonts(pptxBytes,fontPlan.faces,{container:'eot'});}catch(e){diagnostics.push({...diagnostic(e.code??'EXPORT_FAILED','글꼴을 PPT에 포함하지 못했습니다.'),error:safeError(e)});return failed();}
       profile.fontEmbedding=fontPlan.report.map(entry=>({...entry,status:'included'}));

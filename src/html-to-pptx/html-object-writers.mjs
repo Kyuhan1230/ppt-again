@@ -1,12 +1,26 @@
-import {assetDataUrl} from './assets.mjs';
+import {assetDataUrl,sha256} from './assets.mjs';
+import {triangleMarkerMarkup,validTriangleEnds} from './native-triangle-arrows.mjs';
+import {lineEffectsFilter} from './line-effects.mjs';
 import {verifiedBackgroundDataUrl,validateBackgroundCapture} from './background-assets.mjs';
 import {renderChartSvg} from './charts.mjs';
 import {chartHashes} from './chart-input.mjs';
 import {presetVectorMarkup} from './preset-vector.mjs';
+import {parseFragment,serialize} from 'parse5';
+import * as cssTree from 'css-tree';
 
 export const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export const number=v=>String(Number(Number(v).toFixed(10)));
 const backgroundCache=new WeakMap();
+function tableGridFingerprint(body,style,grid){
+  const normalizeCss=value=>cssTree.generate(cssTree.parse(`x{${value}}`)).slice(2,-1);
+  const fragment=parseFragment(`<table>${body}</table>`),table=fragment.childNodes[0];
+  const visit=node=>{
+    if(node.attrs){const style=node.attrs.find(attr=>attr.name==='style');if(style){node.attrs=node.attrs.filter(attr=>attr!==style);node.attrs.push({...style,value:normalizeCss(style.value)});}}
+    for(const child of node.childNodes??[])visit(child);
+  };
+  visit(table);
+  return sha256(Buffer.from(`${JSON.stringify(grid)}\n${normalizeCss(style)}\n${serialize(table)}`));
+}
 function backgroundUrl(assets,id){
   let cache=backgroundCache.get(assets);
   if(!cache){cache=new Map();backgroundCache.set(assets,cache);}
@@ -45,6 +59,8 @@ function backgroundCss(background,assets,imageKey,bounds){
 export function slideBackgroundCss(background,assets,bounds){
   return backgroundCss({...background,color:background?.color??'#fff'},assets,'image',bounds);
 }
+const transparentColor=value=>!value||/^transparent$/i.test(value)||/^#[\da-f]{3}0$/i.test(value)||/^#[\da-f]{6}00$/i.test(value)||/^rgba?\([^)]*(?:,|\/)\s*0(?:\.0+)?%?\s*\)$/i.test(value);
+const latinBreakAttr=(value,text,whiteSpace)=>typeof value==='boolean'&&typeof text==='string'&&text.length<=32768?` data-pptx-latin-line-break="${esc(JSON.stringify({version:2,value,textHash:sha256(Buffer.from(text,'utf8')),whiteSpace}))}"`:'';
 const fontCss=(s,shift=true)=>{
   const baseline=Number.isInteger(s.baseline)&&Math.abs(s.baseline)<=100000?s.baseline:0;
   return `font-family:${JSON.stringify(s.fontFamily)};font-size:${number(s.fontSize*(baseline?2/3:1))}px;font-weight:${s.fontWeight??400};font-style:${s.fontStyle??'normal'};color:${s.color??'#000'};letter-spacing:${s.letterSpacing==='normal'||s.letterSpacing==null?'normal':number(parseFloat(s.letterSpacing))+'px'};${s.disableKerning===true?'font-kerning:none;':''}text-decoration:${s.textDecoration??'none'};${baseline&&shift?`vertical-align:${number(s.fontSize*baseline/100000)}px;`:''}${s.outline?`-webkit-text-stroke:${number(s.outline.width)}px ${s.outline.color};`:''}`;
@@ -75,7 +91,8 @@ const paragraphMarkup=(paragraphs,baseStyle,explicitSeparators=true)=>paragraphs
   const fontSize=Math.max(...p.runs.filter(r=>!r.marker).map(r=>r.style.fontSize),paragraphStyle.fontSize);
   const sourceSpacing=p.sourceSpacing?` data-pptx-source-spacing="${esc(JSON.stringify({values:p.sourceSpacing,fontSize,beforePx:p.beforePx,afterPx:p.afterPx,linePx:parseFloat(p.lineHeight)*(p.lineHeight.endsWith('px')?1:paragraphStyle.fontSize)}))}"`:'';
   const sourceEnd=p.sourceEnd?` data-pptx-source-end="${esc(JSON.stringify(p.sourceEnd))}"`:'';
-  return `<span data-pptx-paragraph${bullet}${bulletSize}${sourceSpacing}${sourceEnd}${p.hangingPunct===true?' data-pptx-hanging-punctuation="1"':''} style="${esc(css)}">${runMarkup(p.runs,!uniformBaseline,Math.max(0,-p.indentPx),!explicitSeparators&&p.hangingPunct===true&&p.align==='left',glyphOffset)}${empty&&(last||!explicitSeparators)?'<br data-pptx-empty>':''}${!last&&explicitSeparators?'\n':''}</span>`;
+  const latinBreak=latinBreakAttr(p.latinLineBreak,p.runs.map(run=>run.text).join(''),explicitSeparators&&baseStyle.whiteSpace==='pre'?'pre':'pre-wrap');
+  return `<span data-pptx-paragraph${bullet}${bulletSize}${sourceSpacing}${sourceEnd}${latinBreak}${p.hangingPunct===true?' data-pptx-hanging-punctuation="1"':''} style="${esc(css)}">${runMarkup(p.runs,!uniformBaseline,Math.max(0,-p.indentPx),!explicitSeparators&&p.hangingPunct===true&&p.align==='left',glyphOffset)}${empty&&(last||!explicitSeparators)?'<br data-pptx-empty>':''}${!last&&explicitSeparators?'\n':''}</span>`;
 }).join('');
 
 function writeText(ctx,output){
@@ -83,6 +100,7 @@ function writeText(ctx,output){
   let {style,body,tag,extra}=output;
           const p=s.padding??{};
           if(node.pptxOrigin&&node.pptxOrigin.documentId===originDocument)extra+=` data-pptx-origin="${esc(JSON.stringify(node.pptxOrigin))}"`;
+          extra+=latinBreakAttr(node.content.latinLineBreak,node.content.text,s.whiteSpace==='pre'?'pre':'pre-wrap');
           if(node.content.placeholderDescription)extra=` data-placeholder-marker="" role="img" tabindex="0" aria-label="${esc(node.content.placeholderDescription)}" title="${esc(node.content.placeholderDescription)}"`;
           style+=fontCss({...s,textDecoration:'none'},false)+`line-height:${s.lineHeight??'normal'};white-space:${s.whiteSpace==='pre'?'pre':'pre-wrap'};overflow:visible;text-align:${s.align??'left'};padding:${p.top??0}px ${p.right??0}px ${p.bottom??0}px ${p.left??0}px;align-content:${({mid:'center',bottom:'end'})[s.valign]??'start'};`;
           if(s.tabSize!==undefined)style+=`tab-size:${number(s.tabSize)}px;`;
@@ -128,19 +146,22 @@ function writeTable(ctx,output){
               let nativeBorders='';
               for(const side of ['top','right','bottom','left']){
                 const border=cs.borders[side],thin=border.style==='solid'&&border.width>=.25&&border.width<=.5&&/^#[a-f\d]{6}$/i.test(border.color??'');
+                const fractional=border.style==='solid'&&border.width>0&&border.width<=2112&&!Number.isInteger(border.width)&&/^#[a-f\d]{6}$/i.test(border.color??'');
                 let paint=border.color;
                 if(thin){
                   const rgb=[1,3,5].map(i=>parseInt(border.color.slice(i,i+2),16));paint=`rgba(${rgb.join(',')},0.5)`;
-                  nativeBorders+=` data-pptx-native-border-${side}="${number(border.width)} ${border.color.toLowerCase()}"`;
                 }
+                if(fractional)nativeBorders+=` data-pptx-native-border-${side}="${number(border.width)} ${border.color.toLowerCase()}"`;
                 css+=`border-${side}:${number(border.width)}px ${border.style} ${paint};`;
               }
               const content=cell.paragraphs?paragraphMarkup(cell.paragraphs,cs,false):runMarkup(cell.runs.length?cell.runs:[{text:cell.text,style:cs}]);
-              body+=`<td${cell.rowSpan>1?` rowspan="${cell.rowSpan}"`:''}${cell.colSpan>1?` colspan="${cell.colSpan}"`:''}${topInset?` data-pptx-inset-top="${number(topInset)}"`:''}${rightInset?` data-pptx-inset-right="${number(rightInset)}"`:''}${bottomInset?` data-pptx-inset-bottom="${number(bottomInset)}"`:''}${leftInset?` data-pptx-inset-left="${number(leftInset)}"`:''}${nativeBorders} style="${esc(css)}">${content}</td>`;
+              body+=`<td${cell.rowSpan>1?` rowspan="${cell.rowSpan}"`:''}${cell.colSpan>1?` colspan="${cell.colSpan}"`:''}${topInset?` data-pptx-inset-top="${number(topInset)}"`:''}${rightInset?` data-pptx-inset-right="${number(rightInset)}"`:''}${bottomInset?` data-pptx-inset-bottom="${number(bottomInset)}"`:''}${leftInset?` data-pptx-inset-left="${number(leftInset)}"`:''}${nativeBorders}${latinBreakAttr(cell.latinLineBreak,cell.text,'pre-wrap')} style="${esc(css)}">${content}</td>`;
             }
             body+='</tr>';
           }
           body+='</tbody>';
+          const grid={version:1,width:b.w,height:b.h,rows:c.rowHeightsCssPx},fingerprint=tableGridFingerprint(body,style,grid);
+          extra+=` data-pptx-table-grid="${esc(JSON.stringify({...grid,fingerprint}))}"`;
 
   Object.assign(output,{style,body,tag,extra});
 }
@@ -166,13 +187,21 @@ function writeShape(ctx,output){
     output.extra=` alt="" src="data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}"`;
     return;
   }
-          style+=backgroundCss(s,assets,'backgroundImage',b)+`border:${s.strokeWidth??0}px solid ${colorWithOpacity(s.stroke??'transparent',s.strokeOpacity??1)};border-radius:${s.shape==='ellipse'?'50%':(s.radius??0)+'px'};`;
-          extra=` data-geometry="${s.svgGeometry?'centerline':'css-border'}" data-shape="${s.shape==='ellipse'?'ellipse':'rect'}"`;
+          // Even an invisible CSS border consumes layout space. Keep its native
+          // width separately so a thin shape retains both its bounds and line.
+          const invisible=s.strokeWidth>0&&transparentColor(s.stroke);
+          // A CSS border has a minimum box size of twice its painted width.
+          // Use a centered outline for narrower native shapes so that the
+          // browser does not silently enlarge their declared geometry.
+          const outlined=s.svgGeometry&&!invisible&&s.strokeWidth>0&&Math.min(b.w,b.h)<2*Math.max(1,s.strokeWidth);
+          style+=backgroundCss(s,assets,'backgroundImage',b)+`border:${invisible||outlined?0:s.strokeWidth??0}px solid ${colorWithOpacity(s.stroke??'transparent',s.strokeOpacity??1)};border-radius:${s.shape==='ellipse'?'50%':(s.radius??0)+'px'};`;
+          if(outlined)style+=`outline:${number(s.strokeWidth)}px solid ${s.stroke};outline-offset:${number(-s.strokeWidth/2)}px;`;
+          extra=` data-geometry="${s.svgGeometry?'centerline':'css-border'}" data-shape="${s.shape==='ellipse'?'ellipse':'rect'}"${invisible?` data-pptx-transparent-stroke-width="${number(s.strokeWidth)}"`:''}${outlined?' data-pptx-narrow-outline=""':''}`;
 
   Object.assign(output,{style,body,tag,extra});
 }
 function writeLine(ctx,output){
-  const {node,s,b,slide,assets,usedIds,originDocument}=ctx;
+  const {node,s,b,slide,assets,usedIds,originDocument,nextArrow}=ctx;
   let {style,body,tag,extra}=output;
           if(s.connectorPoints){
             if(!Array.isArray(s.connectorPoints)||s.connectorPoints.length!==4||!s.connectorPoints.every(p=>Number.isFinite(p?.x)&&Number.isFinite(p?.y)))throw new Error('연결선 좌표가 잘못되었습니다.');
@@ -185,7 +214,24 @@ function writeLine(ctx,output){
           }
           const e=s.endpoints??{start:{x:b.x,y:b.y},end:{x:b.x+b.w,y:b.y+b.h}};
           const nativeWidth=s.strokeWidth??1,visibleWidth=s.renderStrokeWidth??nativeWidth,adjusted=visibleWidth!==nativeWidth;
-          body=`<svg xmlns="http://www.w3.org/2000/svg" width="${number(Math.max(1,b.w))}" height="${number(Math.max(1,b.h))}" style="overflow:visible;display:block"><line${adjusted?` data-pptx-native-width="${number(nativeWidth)}"`:''} x1="${number(e.start.x-b.x)}" y1="${number(e.start.y-b.y)}" x2="${number(e.end.x-b.x)}" y2="${number(e.end.y-b.y)}" style="stroke:${esc(s.stroke??'#000')};stroke-width:${number(visibleWidth)}px;${adjusted?'shape-rendering:crispEdges;':''}"/></svg>`;
+          const lineWidth=s.dash?`--pptx-line-width:${number(visibleWidth)}px;stroke-width:var(--pptx-line-width);stroke-dasharray:calc(4 * var(--pptx-line-width)) calc(3 * var(--pptx-line-width));`:`stroke-width:${number(visibleWidth)}px;`;
+          const arrow=s.beginArrowType||s.endArrowType,triangle=Boolean(s.triangleEnds),sequence=arrow?nextArrow():0;
+          let marker='',startMarker=null,endMarker=null,triangleAttr='';
+          if(triangle){
+            if(!validTriangleEnds(s.triangleEnds)||Boolean(s.triangleEnds.begin)!==(s.beginArrowType==='triangle')||Boolean(s.triangleEnds.end)!==(s.endArrowType==='triangle')||[s.beginArrowType,s.endArrowType].some(v=>v!==undefined&&v!=='triangle'))throw new Error('삼각형 화살표 끝 정보가 일치하지 않습니다.');
+            startMarker=s.triangleEnds.begin?`ppt-triangle-${sequence}-begin`:null;endMarker=s.triangleEnds.end?`ppt-triangle-${sequence}-end`:null;
+            marker=(startMarker?triangleMarkerMarkup(startMarker,s.triangleEnds.begin):'')+(endMarker?triangleMarkerMarkup(endMarker,s.triangleEnds.end):'');
+            triangleAttr=` data-pptx-triangle-ends="${esc(JSON.stringify(s.triangleEnds))}"`;
+          }else{
+            if([s.beginArrowType,s.endArrowType].some(value=>value!==undefined&&value!=='arrow'))throw new Error('지원하지 않는 화살표 끝 모양입니다.');
+            const id=arrow?`ppt-arrow-${sequence}`:null;startMarker=s.beginArrowType?id:null;endMarker=s.endArrowType?id:null;
+            marker=arrow?`<marker id="${id}" markerWidth="5" markerHeight="4" refX="5" refY="0" viewBox="0 -2 5 4" orient="auto-start-reverse" markerUnits="strokeWidth"><path d="M 0 -2 L 5 0 L 0 2" fill="none" stroke="context-stroke" stroke-width="1"/></marker>`:'';
+          }
+          const geometry={x1:Number(number(e.start.x-b.x)),y1:Number(number(e.start.y-b.y)),x2:Number(number(e.end.x-b.x)),y2:Number(number(e.end.y-b.y)),strokeWidth:Number(number(visibleWidth))};
+          const effectId=s.lineEffects?`effect-${sha256(JSON.stringify([slide.id,node.id])).slice(0,20)}`:null;
+          const effect=effectId?lineEffectsFilter(s.lineEffects,effectId,geometry):'',defs=marker||effect?`<defs>${marker}${effect}</defs>`:'';
+          const effectAttrs=effectId?` filter="url(#${effectId})" data-pptx-line-effects="${esc(JSON.stringify({effects:s.lineEffects,geometry,id:effectId}))}"`:'';
+          body=`<svg xmlns="http://www.w3.org/2000/svg" width="${number(Math.max(1,b.w))}" height="${number(Math.max(1,b.h))}" style="overflow:visible;display:block">${defs}<line${effectAttrs}${triangleAttr}${s.lineCap==='flat'?' data-pptx-flat-cap=""':''}${startMarker?` marker-start="url(#${startMarker})"`:''}${endMarker?` marker-end="url(#${endMarker})"`:''}${adjusted?` data-pptx-native-width="${number(nativeWidth)}"`:''} x1="${number(e.start.x-b.x)}" y1="${number(e.start.y-b.y)}" x2="${number(e.end.x-b.x)}" y2="${number(e.end.y-b.y)}" style="stroke:${esc(s.stroke??'#000')};${lineWidth}${adjusted?'shape-rendering:crispEdges;':''}"/></svg>`;
 
   Object.assign(output,{style,body,tag,extra});
 }
@@ -194,10 +240,12 @@ function writeImage(ctx,output){
   let {style,body,tag,extra}=output;
           const asset=assets.get(node.content.assetId);if(!asset.mime.startsWith('image/'))throw new Error('그림에는 그림 자산만 사용할 수 있습니다.');
           if(node.content.editableVector){
+            if(node.content.preservedNative)throw new Error('그림과 원본 도형 보존 정보를 동시에 사용할 수 없습니다.');
             const vector=presetVectorMarkup(node.content.editableVector);
             tag='svg';extra=` xmlns="http://www.w3.org/2000/svg" data-preset-vector="" data-pptx-vector="${esc(JSON.stringify(node.content.editableVector))}" viewBox="0 0 ${number(vector.width)} ${number(vector.height)}"`;body=vector.body;style+='display:block;';
           }else{
-            tag='img';extra=` alt="" src="${esc(assetDataUrl(asset))}"${node.content.duotoneBaked?' data-duotone-baked=""':''}${node.content.snippedTextBackground?' data-snip-background=""':''}`;style+='display:block;';
+            tag='img';extra=` alt="" src="${esc(assetDataUrl(asset))}"${node.content.duotoneBaked?' data-duotone-baked=""':''}${node.content.snippedTextBackground?' data-snip-background=""':''}${node.content.gradientImageFallback?' data-pptx-gradient-image-fallback=""':''}${node.content.systemColorFixed?' data-pptx-system-color-fixed=""':''}`;style+='display:block;';
+            if(node.content.preservedNative)extra+=` data-pptx-preserved="${esc(JSON.stringify(node.content.preservedNative))}"`;
             if(node.content.rounding){extra+=' data-pptx-rounded-image=""';style+='border-radius:50%;';}
             const crop=node.content.crop;if(crop)style+=`object-fit:fill;object-view-box:inset(${number(crop.top/1000)}% ${number(crop.right/1000)}% ${number(crop.bottom/1000)}% ${number(crop.left/1000)}%);`;
           }
@@ -208,12 +256,12 @@ function writeGroup(ctx,output){output.style+='pointer-events:none;';}
 const writers={text:writeText,table:writeTable,chart:writeChart,shape:writeShape,line:writeLine,image:writeImage,group:writeGroup};
 
 // Ordering, ID allocation and shared context belong to the slide traversal.
-export function writeHtmlObject(node,{slide,assets,usedIds,originDocument}){
+export function writeHtmlObject(node,{slide,assets,usedIds,originDocument,nextArrow}){
   const b=node.boxCssPx,s=node.style;
   const output={style:`position:absolute;box-sizing:border-box;left:${number(b.x)}px;top:${number(b.y)}px;width:${number(b.w)}px;height:${number(b.h)}px;z-index:${node.zOrder};opacity:${s.opacity??1};`,body:'',tag:'div',extra:''};
   const writer=writers[node.kind];
   if(!writer)throw new Error('지원하지 않는 HTML 출력 객체입니다.');
-  const complete=writer({node,s,b,slide,assets,usedIds,originDocument},output);
+  const complete=writer({node,s,b,slide,assets,usedIds,originDocument,nextArrow},output);
   if(complete!==undefined)return complete;
   let {style,body,tag,extra}=output;
   if(s.shadow){const sh=s.shadow;style+=`box-shadow:${number(sh.x)}px ${number(sh.y)}px ${number(sh.blur)}px rgba(${sh.r},${sh.g},${sh.b},${number(sh.alpha)});`;extra+=' data-pptx-outer-shadow=""';}

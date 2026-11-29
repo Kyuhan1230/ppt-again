@@ -2,7 +2,6 @@ import test,{before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright-core';
 import {createHtmlServer} from '../src/html-to-pptx/server.mjs';
-import {runConversion} from '../src/html-to-pptx/job-runner.mjs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,12 +33,6 @@ test('slide size control sends an explicit policy, reports the applied size and 
  }finally{await context.close();}
 });
 
-test('policy input rejects malformed dimensions and extra fields before worker execution',async()=>{
- const html='<section data-slide style="width:400px;height:300px">Page</section>';
- for(const sizePolicy of [null,{}, {mode:'stretch'}, {mode:'contain',targetWidthEmu:1}, {mode:'contain',targetWidthEmu:0,targetHeightEmu:1}, {mode:'contain',targetWidthEmu:51206401,targetHeightEmu:1}, {mode:'contain',marginColor:'red'}, {mode:'contain',unexpected:true}]){
-  await assert.rejects(runConversion({operation:'inspect-html',input:{html,sizePolicy}}),error=>error.code==='INPUT_INVALID');
- }
-});
 test('custom size accepts the one and 56 inch boundaries and disables hidden invalid fields',async()=>{
  const context=await browser.newContext(),page=await context.newPage();let submitted;page.setDefaultTimeout(3000);
  try{

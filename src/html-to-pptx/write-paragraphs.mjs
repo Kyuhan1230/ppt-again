@@ -20,13 +20,19 @@ export function paragraphTextRuns(paragraph,makeRun,fallbackStyle){
 
 // PptxGenJS cannot independently set a paragraph's bullet and hanging indent.
 export function applyTextParagraphs(bytes,model,pointScale,paint,resolveFont){
-  if(!model.slides.some(slide=>slide.nodes.some(node=>node.content?.paragraphs||node.content?.cells?.some(cell=>cell.paragraphs))))return bytes;
+  const hasBreak=value=>typeof value?.latinLineBreak==='boolean';
+  const needsParagraphs=node=>node.content?.paragraphs||hasBreak(node.content)||node.content?.cells?.some(cell=>cell.paragraphs||hasBreak(cell));
+  if(!model.slides.some(slide=>slide.nodes.some(needsParagraphs)))return bytes;
   const parts=unzipSync(bytes),serializer=new XMLSerializer();
   for(const [slideIndex,slide] of model.slides.entries()){
-    const targets=slide.nodes.filter(node=>node.content?.paragraphs||node.content?.cells?.some(cell=>cell.paragraphs));
+    const targets=slide.nodes.filter(needsParagraphs);
     if(!targets.length)continue;
     const path=`ppt/slides/slide${slideIndex+1}.xml`,doc=new DOMParser().parseFromString(strFromU8(parts[path]),'application/xml');
     const create=(name,attributes={})=>{const element=doc.createElementNS(A,`a:${name}`);for(const [key,value] of Object.entries(attributes))element.setAttribute(key,String(value));return element;};
+    const setBreak=(paragraph,value)=>{
+      let properties=child(paragraph,'pPr');if(!properties){properties=create('pPr');paragraph.insertBefore(properties,paragraph.firstChild);}
+      properties.setAttribute('latinLnBrk',value?'1':'0');
+    };
     const write=(body,paragraphs)=>{
       const output=elements(body,'p');
       if(output.length!==paragraphs.length)throw new Error('문단 수가 변환 과정에서 달라졌습니다.');
@@ -35,6 +41,7 @@ export function applyTextParagraphs(bytes,model,pointScale,paint,resolveFont){
       for(const [index,paragraph] of paragraphs.entries()){
         const p=output[index];let properties=child(p,'pPr');
         if(!properties){properties=create('pPr');p.insertBefore(properties,p.firstChild);}
+        if(hasBreak(paragraph))setBreak(p,paragraph.latinLineBreak);
         let end=child(p,'endParaRPr');
         if(paragraph.sourceEnd?.mode==='implicit'){if(end)p.removeChild(end);}
         else if(paragraph.sourceEnd?.mode==='explicit'){
@@ -76,13 +83,19 @@ export function applyTextParagraphs(bytes,model,pointScale,paint,resolveFont){
       const nv=all(doc,'cNvPr').find(item=>item.getAttribute('name')===node.id);
       if(!nv)throw new Error('문단을 적용할 PPT 객체를 찾지 못했습니다.');
       const object=nv.parentNode.parentNode;
-      if(node.kind==='text')write(child(object,'txBody'),node.content.paragraphs);
+      if(node.kind==='text'){
+        const body=child(object,'txBody');
+        if(node.content.paragraphs)write(body,node.content.paragraphs);
+        else for(const paragraph of elements(body,'p'))setBreak(paragraph,node.content.latinLineBreak);
+      }
       else if(node.kind==='table'){
         const rows=elements(all(object,'tbl')[0],'tr');
-        for(const cell of node.content.cells.filter(item=>item.paragraphs)){
+        for(const cell of node.content.cells.filter(item=>item.paragraphs||hasBreak(item))){
           const nativeCell=elements(rows[cell.row],'tc')[cell.col];
           if(!nativeCell)throw new Error('문단을 적용할 PPT 표 셀을 찾지 못했습니다.');
-          write(child(nativeCell,'txBody'),cell.paragraphs);
+          const body=child(nativeCell,'txBody');
+          if(cell.paragraphs)write(body,cell.paragraphs);
+          else for(const paragraph of elements(body,'p'))setBreak(paragraph,cell.latinLineBreak);
         }
       }
     }

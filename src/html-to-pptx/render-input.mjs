@@ -1,4 +1,5 @@
-import {parse, serialize} from 'parse5';
+import {serialize} from 'parse5';
+import {parseHtml as parse} from './html-parser.mjs';
 import * as cssTree from 'css-tree';
 import {attribute, walkHtml} from './input.mjs';
 import {assetDataUrl} from './assets.mjs';

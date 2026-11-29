@@ -87,7 +87,9 @@
         <p id="output-help" class="help">지원 제한은 결과에서 확인하세요.</p>
         <button type="button" id="download-button" disabled>변환 파일 다운로드</button>
         <button type="button" id="partial-download-button" hidden disabled>변환 가능한 장표만 받기</button>
+        <button type="button" id="save-edited-html" hidden>수정한 HTML 내려받기</button>
         <p id="partial-download-note" class="important-note" hidden></p>
+        <p id="chart-pending-note" class="important-note" role="status" hidden>적용하지 않은 차트 숫자가 있습니다. 각 차트의 입력을 적용하거나 지운 뒤 파일을 내려받으세요.</p>
         <div class="job-actions">
           <button type="button" id="cancel-button" disabled>취소</button>
           <button type="button" id="delete-button" disabled>작업 삭제</button>
@@ -105,6 +107,7 @@
         <span id="status-badge" data-state="idle">파일 선택 대기</span>
       </div>
       <p id="duration-note" class="duration-note" role="status" aria-live="polite" hidden></p>
+      <div class="job-actions"><button type="button" id="conversion-log-button" hidden>변환 기록 내려받기</button></div>
       <p id="slide-size-report" class="help" role="status" hidden></p>
       <details id="slide-size-details" class="inline-help" hidden><summary>장표별 크기와 여백 보기</summary><ul id="slide-size-list"></ul></details>
       <p id="html-pagination-report" class="help" role="status" hidden></p>
@@ -128,6 +131,13 @@
         <p id="slide-detail" class="help"></p>
       </div>
       <p id="quality-note" class="quality-note">HTML 미리보기입니다. 원본 PowerPoint 화면은 아닙니다.</p>
+      <details id="chart-exact-area" class="inline-help" hidden>
+        <summary>차트 숫자 원문 확인·수정</summary>
+        <p class="help">PPT에서 만든 HTML에 보존된 차트를 선택하세요. 수정은 이 작업에만 반영되며 원본 파일은 바뀌지 않습니다.</p>
+        <label for="chart-exact-select">차트 선택</label>
+        <select id="chart-exact-select"></select>
+        <div id="chart-exact-editor"></div>
+      </details>
       <details id="diagnostics" hidden>
         <summary><span id="diagnostic-heading">확인할 내용</span><span id="diagnostic-summary" aria-live="polite"></span></summary>
         <ul id="diagnostic-list"></ul>

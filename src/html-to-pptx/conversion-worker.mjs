@@ -10,7 +10,10 @@ import {createBrowserRuntime} from './browser-runtime.mjs';
 import {chartText,validateChart} from './charts.mjs';
 import {sha256} from './assets.mjs';
 import {renderPowerPointChartImages} from './powerpoint-chart-images.mjs';
+import {renderPowerPointEquationImages} from './powerpoint-equation-images.mjs';
 import {safeError} from './error-log.mjs';
+import {inspectExactChartHtml,editExactChartHtml} from './chart-exact-html.mjs';
+import {createExactChartPreviewRenderer} from './chart-exact-preview.mjs';
 import {publicDiagnostic} from './public-diagnostics.mjs';
 
 let runtime=null,cancelled=false,started=false,finished=false;
@@ -37,7 +40,8 @@ async function analyzeHtml(source,selected=false){
   if(selected)rejectInvalidInspectionInput(input);
   checkModel(input.project);
   limit(input.fontFaces.length>32||input.assets.filter(asset=>asset.mime.startsWith('font/')).reduce((n,asset)=>n+asset.bytes.length,0)>32*1024*1024);
-  runtime=await createBrowserRuntime({checkLimits:true,onBrowserProcess:pid=>{if(process.connected)process.send({type:'browser',pid});}});
+  const omitLargePreview=source.capturePreview!==false&&['editable-slides-v1','editable-slides-v2'].includes(input.profile)&&input.declaredSlideCount>=50&&Buffer.byteLength(source.html,'utf8')>12*1024*1024;
+  runtime=await createBrowserRuntime({capture:source.capturePreview!==false&&!omitLargePreview,checkLimits:true,onBrowserProcess:pid=>{if(process.connected)process.send({type:'browser',pid});}});
   if(cancelled)return null;
   let measured;
   if (selected) {
@@ -49,6 +53,7 @@ async function analyzeHtml(source,selected=false){
   }
   limit(runtime.limitExceeded);
   checkModel(measured.model);
+  if(omitLargePreview)measured.diagnostics.push({code:'HTML_PREVIEW_UNAVAILABLE',severity:'warning',slideId:null,nodeId:null,sourceRef:null,message:'장표가 많고 HTML 크기가 커 미리보기를 생략했습니다. 진단과 결과 파일을 확인해 주세요.'});
   return {input,measured};
 }
 async function inspectHtml(source,verify=false){
@@ -72,7 +77,11 @@ process.on('message',async message=>{
   started=true;let result,error;
   try{
     if(cancelled)return;
-    if(message.operation==='analyze-html'){
+    if(message.operation==='inspect-chart'){
+      result={view:inspectExactChartHtml(message.input.html,message.input)};
+    }else if(message.operation==='edit-chart'){
+      result=await editExactChartHtml(message.input.html,message.input,{renderPreview:createExactChartPreviewRenderer(message.input.geometry)});
+    }else if(message.operation==='analyze-html'){
       result=await analyzeHtml(message.input);
     }else if(message.operation==='analyze-html-selection'){
       result=await analyzeHtml(message.input,true);
@@ -82,7 +91,7 @@ process.on('message',async message=>{
       result=await inspectHtml(message.input,true);
     }else if(message.operation==='analyze-pptx'){
       const bytes=message.input instanceof Uint8Array?message.input:message.input.bytes,options=message.input instanceof Uint8Array?{}:message.input.options;
-      const parsed=await readPptx(bytes,options,{renderChartImages:renderPowerPointChartImages});checkModel(parsed.model);
+      const parsed=await readPptx(bytes,options,{renderChartImages:renderPowerPointChartImages,renderEquationImages:renderPowerPointEquationImages});checkModel(parsed.model);
       const input={profile:'pptx-v1',source:{sha256:sha256(bytes)},options};
       let measured={model:parsed.model,measurements:[],environment:{},diagnostics:[...parsed.diagnostics],previews:[]};
       if(parsed.status==='parsed'){
@@ -90,13 +99,19 @@ process.on('message',async message=>{
         if(generated.status==='generated'){
           // Exported HTML comes from the validated current PPT model. A preview
           // renderer is optional for this direction, never for HTML→PPTX.
+          // Keep analysis and its DOM/resource limits even when screenshots of
+          // a large document would exhaust the worker's browser memory budget.
+          const omitLargePreview=Buffer.byteLength(generated.html,'utf8')>12*1024*1024;
           try{
-            const preview=await analyzeHtml({html:generated.html});
+            const preview=await analyzeHtml({html:generated.html,capturePreview:!omitLargePreview});
             if(cancelled)return;
             const fatal=preview.measured.diagnostics.find(d=>d.severity==='error'&&['INPUT_INVALID','INPUT_LIMIT','LIMIT_EXCEEDED'].includes(d.code));
             if(fatal)throw Object.assign(new Error('INPUT_LIMIT'),{code:'INPUT_LIMIT'});
+            if(omitLargePreview){
+              measured.diagnostics.push({code:'PPTX_PREVIEW_UNAVAILABLE',severity:'warning',reasonKey:'PPTX_PREVIEW_SKIPPED_SIZE',message:'HTML 크기가 커 미리보기를 생략했습니다. HTML을 직접 확인해 주세요.'});
+            }else{
             const previewIds=new Set(preview.measured.previews.map(p=>p.slideId));
-            const previewDiagnostics=preview.measured.diagnostics.filter(d=>!['SOURCE_PLACEHOLDER_PRESENT','PPTX_IMAGE_DUOTONE_BAKED','PPTX_ANIMATION_OMITTED','PPTX_SHAPE_IMAGE_APPROXIMATED'].includes(d.code)).map(d=>{
+            const previewDiagnostics=preview.measured.diagnostics.filter(d=>!['SOURCE_PLACEHOLDER_PRESENT','PPTX_IMAGE_DUOTONE_BAKED','PPTX_ANIMATION_OMITTED','PPTX_TRANSITION_NATIVE_PRESERVED','PPTX_SHAPE_IMAGE_APPROXIMATED','PPTX_GRADIENT_IMAGE_FALLBACK','PPTX_GRADIENT_NATIVE_PRESERVED','PPTX_SYSTEM_COLOR_APPROXIMATED'].includes(d.code)).map(d=>{
               if(d.severity!=='error')return d;
               if(d.code==='FONT_UNAVAILABLE')return {...d,code:'FONT_PREVIEW_SUBSTITUTED',severity:'warning'};
               const captured=d.slideId?previewIds.has(d.slideId):previewIds.size===parsed.model.slides.length;
@@ -105,6 +120,7 @@ process.on('message',async message=>{
             for(const slide of parsed.model.slides)if(!previewIds.has(slide.id)&&!previewDiagnostics.some(d=>d.code==='PPTX_PREVIEW_UNAVAILABLE'&&d.slideId===slide.id))previewDiagnostics.push({code:'PPTX_PREVIEW_UNAVAILABLE',severity:'warning',reasonKey:'PREVIEW_UNAVAILABLE',slideId:slide.id,message:'HTML은 만들었지만 미리보기를 확인하지 못했습니다.'});
             const diagnostics=[...measured.diagnostics,...previewDiagnostics];
             measured={...preview.measured,model:parsed.model,diagnostics:[...new Map(diagnostics.map(d=>[JSON.stringify(d),d])).values()]};
+            }
           }catch(error){
             if(cancelled||['INPUT_INVALID','INPUT_LIMIT','LIMIT_EXCEEDED','JOB_CANCELLED','JOB_MEMORY_LIMIT','JOB_TIMEOUT'].includes(error.code))throw error;
             measured.diagnostics.push({code:'PPTX_PREVIEW_UNAVAILABLE',severity:'warning',reasonKey:'PREVIEW_UNAVAILABLE',message:'HTML은 만들었지만 미리보기를 확인하지 못했습니다.',error:safeError(error)});
@@ -116,7 +132,7 @@ process.on('message',async message=>{
       checkModel(message.input.model);result=await exportPptx(message.input,{fontEmbedding:message.input.model.fonts?.length?'auto':'off'});
       limit(result.pptxBytes?.length>64*1024*1024);
     }else if(message.operation==='read-pptx'){
-      result=await readPptx(message.input instanceof Uint8Array?message.input:message.input.bytes,message.input instanceof Uint8Array?{}:message.input.options,{renderChartImages:renderPowerPointChartImages});checkModel(result.model);
+      result=await readPptx(message.input instanceof Uint8Array?message.input:message.input.bytes,message.input instanceof Uint8Array?{}:message.input.options,{renderChartImages:renderPowerPointChartImages,renderEquationImages:renderPowerPointEquationImages});checkModel(result.model);
     }else if(message.operation==='export-html'){
       checkModel(message.input);result=exportHtml(message.input);
     }else throw new Error('INPUT_INVALID');

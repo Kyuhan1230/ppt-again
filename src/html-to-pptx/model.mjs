@@ -3,18 +3,18 @@ import {validateTable,validParagraphBullet,validSourceSpacing,validSourceEnd} fr
 import {validateChart} from './charts.mjs';
 import {validPresetVector} from './preset-vector.mjs';
 import {validTransition} from './transitions.mjs';
+import {validLineEffects} from './line-effects.mjs';
+import {validTriangleEnds} from './native-triangle-arrows.mjs';
 const record = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonempty = v => typeof v === 'string' && v.trim().length > 0;
 const digest = v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const kinds = new Set(['text', 'shape', 'line', 'image', 'group', 'table', 'chart']);
-const codes = new Set(['PPTX_FONT_REPLACED', 'PPTX_OBJECT_PLACEHOLDER', 'PPTX_OBJECT_SPLIT', 'SOURCE_PLACEHOLDER_PRESENT', 'PPTX_PREVIEW_UNAVAILABLE', 'PPTX_PREVIEW_LAYOUT_APPROXIMATED', 'PPTX_GROUP_SCALE_APPROXIMATED', 'PPTX_SHAPE_IMAGE_APPROXIMATED', 'INPUT_INVALID', 'SLIDE_ROOT_REQUIRED', 'SELECTION_REQUIRED', 'SLIDE_CONTENT_OUTSIDE', 'SLIDE_CONTENT_UNOBSERVED', 'ASSET_MISSING', 'FONT_UNAVAILABLE', 'FONT_SUBSTITUTED', 'FONT_PREVIEW_SUBSTITUTED',
-  'PPTX_IMAGE_APPEARANCE_APPROXIMATED', 'BACKGROUND_JPEG_UNVERIFIED', 'PPTX_TABLE_STYLE_APPROXIMATED', 'PPTX_SHADOW_OMITTED', 'PPTX_SHADOW_APPROXIMATED', 'PPTX_ARROWHEAD_OMITTED',
-  'PPTX_MATH_IMAGE_FALLBACK', 'PPTX_IMAGE_DUOTONE_BAKED', 'PPTX_ANIMATION_OMITTED',
+const codes = new Set(['PPTX_FONT_REPLACED','PPTX_OBJECT_PLACEHOLDER','SOURCE_PLACEHOLDER_PRESENT','PPTX_PREVIEW_UNAVAILABLE','PPTX_PREVIEW_LAYOUT_APPROXIMATED','PPTX_GROUP_SCALE_APPROXIMATED','PPTX_SHAPE_IMAGE_APPROXIMATED','PPTX_HAIRLINE_APPROXIMATED','PPTX_GRADIENT_IMAGE_FALLBACK','PPTX_SYSTEM_COLOR_APPROXIMATED','INPUT_INVALID','SLIDE_ROOT_REQUIRED','ASSET_MISSING','FONT_UNAVAILABLE','FONT_SUBSTITUTED','FONT_PREVIEW_SUBSTITUTED','PPTX_IMAGE_APPEARANCE_APPROXIMATED','PPTX_TABLE_STYLE_APPROXIMATED','PPTX_SHADOW_OMITTED','PPTX_SHADOW_APPROXIMATED','PPTX_ARROWHEAD_OMITTED','PPTX_MATH_IMAGE_FALLBACK','PPTX_IMAGE_DUOTONE_BAKED','PPTX_ANIMATION_OMITTED','PPTX_TRANSITION_NATIVE_PRESERVED','PPTX_GRADIENT_NATIVE_PRESERVED','PPTX_CHART_NATIVE_PRESERVED','PPTX_EQUATION_NATIVE_PRESERVED','PPTX_EQUATION_THEME_APPROXIMATED','PPTX_CHART_PRECISION_RISK','PRESERVED_PREVIEW_CHANGED','PPTX_LINE_EFFECT_PREVIEW_APPROXIMATED','PPTX_OBJECT_SPLIT','SELECTION_REQUIRED','SLIDE_CONTENT_OUTSIDE','SLIDE_CONTENT_UNOBSERVED','BACKGROUND_JPEG_UNVERIFIED',
   'FONT_INVALID','FONT_FORMAT_UNSUPPORTED','FONT_VARIABLE_UNSUPPORTED','FONT_STYLE_UNSUPPORTED','FONT_STYLE_MISMATCH','FONT_GLYPH_MISSING',
   'FONT_SOURCE_UNSUPPORTED','FONT_SUBSET_UNSUPPORTED','FONT_ASSET_LIMIT','FONT_EMBEDDING_RESTRICTED','FONT_EMBEDDING_INVALID','FONT_EMBEDDING_UNSUPPORTED',
   'FONT_PREVIEW_ONLY','FONT_BITMAP_ONLY','FONT_SUBSETTING_RESTRICTED','FONT_NOT_PORTABLE',
   'CHART_DATA_REQUIRED','CHART_DATA_MISMATCH','LIMIT_EXCEEDED',
-  'TABLE_LAYOUT_APPROXIMATED', 'TABLE_HEIGHT_EXPANDED', 'PARAGRAPH_SPACING_APPROXIMATED', 'SVG_TEXT_APPROXIMATED', 'SCRIPT_REQUIRED', 'UNSUPPORTED_OBJECT', 'SVG_TEXT_NOT_EDITABLE', 'RENDER_INCOMPLETE', 'EXPORT_FAILED', 'PAGINATION_UNSUPPORTED']);
+  'TABLE_LAYOUT_APPROXIMATED', 'TABLE_HEIGHT_EXPANDED', 'PARAGRAPH_SPACING_APPROXIMATED', 'SVG_TEXT_APPROXIMATED', 'PRINT_LAYOUT_USED', 'HTML_PREVIEW_UNAVAILABLE', 'SCRIPT_REQUIRED', 'UNSUPPORTED_OBJECT', 'SVG_TEXT_NOT_EDITABLE', 'RENDER_INCOMPLETE', 'EXPORT_FAILED', 'PAGINATION_UNSUPPORTED']);
 
 export function diagnostic(code, message, location = {}, severity = 'error') {
   return {code, severity, slideId: location.slideId ?? null, nodeId: location.nodeId ?? null,
@@ -101,6 +101,11 @@ export function validateModel(value) {
         check(record(n.style), `${np}.style`, 'Expected style');
         if(n.style?.wrapAllowance!==undefined)check(Number.isFinite(n.style.wrapAllowance)&&n.style.wrapAllowance>=0&&n.style.wrapAllowance<=5000,`${np}.style.wrapAllowance`,'Invalid text wrapping allowance');
         if(n.style?.renderStrokeWidth!==undefined)check(n.kind==='line'&&Number.isFinite(n.style.renderStrokeWidth)&&n.style.renderStrokeWidth>=n.style.strokeWidth&&n.style.renderStrokeWidth<=1024,`${np}.style.renderStrokeWidth`,'Invalid visible line width');
+        if(n.style?.lineCap!==undefined)check(n.kind==='line'&&n.style.lineCap==='flat',`${np}.style.lineCap`,'Unsupported line cap');
+        for(const key of ['beginArrowType','endArrowType'])if(n.style?.[key]!==undefined)check(n.kind==='line'&&['arrow','triangle'].includes(n.style[key]),`${np}.style.${key}`,'Unsupported arrow end');
+        if(n.style?.triangleEnds!==undefined)check(n.kind==='line'&&validTriangleEnds(n.style.triangleEnds)&&Boolean(n.style.triangleEnds.begin)===(n.style.beginArrowType==='triangle')&&Boolean(n.style.triangleEnds.end)===(n.style.endArrowType==='triangle'),`${np}.style.triangleEnds`,'Invalid triangle end sizes');
+        else check(n.style?.beginArrowType!=='triangle'&&n.style?.endArrowType!=='triangle',`${np}.style.triangleEnds`,'Missing triangle end sizes');
+        if(n.style?.lineEffects!==undefined)check(n.kind==='line'&&validLineEffects(n.style.lineEffects),`${np}.style.lineEffects`,'Invalid line effects');
         if(n.style?.shadow!==undefined){
           const sh=n.style.shadow;check(record(sh)&&['x','y'].every(k=>Number.isFinite(sh[k])&&Math.abs(sh[k])<=2000)&&Number.isFinite(sh.blur)&&sh.blur>=0&&sh.blur<=2000&&['r','g','b'].every(k=>Number.isInteger(sh[k])&&sh[k]>=0&&sh[k]<=255)&&Number.isFinite(sh.alpha)&&sh.alpha>=0&&sh.alpha<=1,`${np}.style.shadow`,'Invalid outer shadow');
         }
@@ -112,6 +117,7 @@ export function validateModel(value) {
         }
         if (n.kind === 'text') {
           check(typeof n.content?.text === 'string', `${np}.content.text`, 'Expected text');
+          if(n.content?.latinLineBreak!==undefined)check(typeof n.content.latinLineBreak==='boolean'&&!n.content.paragraphs,`${np}.content.latinLineBreak`,'Invalid original line break');
           if(n.style?.tabSize!==undefined)check(Number.isFinite(n.style.tabSize)&&n.style.tabSize>0&&n.style.tabSize<=5000,`${np}.style.tabSize`,'Invalid tab size');
           if(n.content?.paragraphs!==undefined){
             const paragraphs=array(n.content.paragraphs,`${np}.content.paragraphs`);
@@ -129,6 +135,7 @@ export function validateModel(value) {
               if(para.bullet!==undefined)check(validParagraphBullet(para.bullet),`${pp}.bullet`,'Invalid paragraph bullet');
               if(para.sourceSpacing!==undefined)check(validSourceSpacing(para.sourceSpacing),`${pp}.sourceSpacing`,'Invalid source spacing');
               if(para.sourceEnd!==undefined)check(validSourceEnd(para.sourceEnd),`${pp}.sourceEnd`,'Invalid paragraph end formatting');
+              if(para.latinLineBreak!==undefined)check(typeof para.latinLineBreak==='boolean',`${pp}.latinLineBreak`,'Invalid original line break');
             }
             if(paragraphs.every(para=>record(para)&&Array.isArray(para.runs)))check(paragraphs.map(para=>para.runs.map(r=>r?.text??'').join('')).join('\n')===n.content.text,`${np}.content.paragraphs`,'Paragraphs do not match text');
           }
@@ -138,6 +145,8 @@ export function validateModel(value) {
           if(n.content?.rounding!==undefined)check(n.content.rounding===true,`${np}.content.rounding`,'Invalid image shape');
           if(n.content?.duotoneBaked!==undefined)check(n.content.duotoneBaked===true,`${np}.content.duotoneBaked`,'Invalid image effect flag');
           if(n.content?.snippedTextBackground!==undefined)check(n.content.snippedTextBackground===true&&d.assets.find(a=>a.id===n.content.assetId)?.mime==='image/svg+xml',`${np}.content.snippedTextBackground`,'Invalid text shape background');
+          if(n.content?.gradientImageFallback!==undefined)check(n.content.gradientImageFallback===true,`${np}.content.gradientImageFallback`,'Invalid gradient picture flag');
+          if(n.content?.systemColorFixed!==undefined)check(n.content.systemColorFixed===true,`${np}.content.systemColorFixed`,'Invalid fixed system color flag');
           if(n.content?.editableVector!==undefined){
             check(validPresetVector(n.content.editableVector),`${np}.content.editableVector`,'Invalid editable vector');
             check(d.assets.find(a=>a.id===n.content.assetId)?.mime==='image/svg+xml'&&!n.content.crop,`${np}.content.editableVector`,'Editable vector requires an uncropped SVG asset');

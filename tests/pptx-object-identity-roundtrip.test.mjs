@@ -209,6 +209,34 @@ test('group opacity on a painted shape with direct text cannot be flattened into
   assert.ok(output.diagnostics.some(d=>d.severity==='error'&&d.code==='UNSUPPORTED_OBJECT'));
 });
 
+test('group opacity with direct text and fill, outline, or border is rejected',async()=>{
+  const source=await fromPpt(),element=sourceElement(source.html);
+  const direct=element.replace(/<span data-pptx-text-content[^>]*>[\s\S]*<\/span><\/div>$/,'Current plan</div>')
+    .replace('opacity:1;','opacity:0.5;');
+  for(const [label,edited] of [
+    ['fill only',direct.replace(/outline:[^;]*;/,'outline:none;')],
+    ['outline only',direct.replace('background:#123456','background:transparent')],
+    ['border only',direct.replace('background:#123456','background:transparent').replace(/outline:[^;]*;/,'outline:none;border:2px solid #abcdef;')],
+  ]){
+    assert.notEqual(edited,direct,label);
+    const {output}=await fromHtml(source.html.replace(element,edited));
+    assert.equal(output.status,'failed',label);
+    assert.ok(output.diagnostics.some(d=>d.severity==='error'&&d.code==='UNSUPPORTED_OBJECT'&&d.message.includes('합성하는 투명도')),label);
+  }
+});
+
+test('group opacity on unpainted direct text remains supported',async()=>{
+  const source=await fromPpt(),element=sourceElement(source.html);
+  const edited=element.replace(/<span data-pptx-text-content[^>]*>[\s\S]*<\/span><\/div>$/,'Current plan</div>')
+    .replace('opacity:1;','opacity:0.5;')
+    .replace('background:#123456','background:transparent')
+    .replace(/outline:[^;]*;/,'outline:none;');
+  assert.notEqual(edited,element);
+  const {output}=await fromHtml(source.html.replace(element,edited));
+  assert.equal(output.status,'generated',JSON.stringify(output.diagnostics));
+  assert.match(nativeShapes(slideDocument(output.pptxBytes))[0].textContent,/Current plan/);
+});
+
 test('invalid origin metadata is not used to merge otherwise independent content',async()=>{
   const source=await fromPpt(),element=sourceElement(source.html);
   const mutations=[

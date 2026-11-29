@@ -13,6 +13,7 @@ const child=(n,name)=>elements(n).find(c=>c.localName===name);
 const all=(n,name)=>n?[...n.getElementsByTagNameNS('*',name)]:[];
 const attr=(n,k,fallback=null)=>n?.hasAttribute(k)?n.getAttribute(k):fallback;
 const num=(n,k,fallback=0)=>Number(attr(n,k,fallback));
+const transformFlag=(n,key)=>['1','true'].includes(attr(n,key,'0'));
 const px=n=>n/EMU_PER_CSS_PX;
 const C='http://schemas.openxmlformats.org/drawingml/2006/chart';
 const R='http://schemas.openxmlformats.org/officeDocument/2006/relationships',A='http://schemas.openxmlformats.org/drawingml/2006/main';
@@ -176,7 +177,7 @@ export function readGraphicFrame({object,node,ownerFile,relationRecords,parts,ch
                   const ambiguous=layer==='slide'&&Number.isSafeInteger(shapeId)&&shapeId>0&&matches.length>1;
                   diagnostics.push({...diagnostic('UNSUPPORTED_OBJECT','차트의 원본 위치를 안전하게 확인할 수 없어 그림으로 대체하지 못했습니다.',{slideId:slide.id,nodeId:id}),slideNumber:index+1,objectName:base,objectType:'chart',reasonKey:ambiguous?'PPTX_CHART_IMAGE_ID_AMBIGUOUS':'PPTX_CHART_IMAGE_FAILED',blocking:true});
                 }else{
-                  slide.nodes.push(node);pendingChartImages.push({slideNumber:index+1,slideId:slide.id,nodeId:id,shapeId,node,objectName:base});
+                  slide.nodes.push(node);pendingChartImages.push({slideNumber:index+1,slideId:slide.id,nodeId:id,shapeId,node,objectName:base,chartPath});
                 }
                 return;
               }
@@ -205,15 +206,14 @@ export function readGraphicFrame({object,node,ownerFile,relationRecords,parts,ch
               table.node.boxCssPx.h=table.node.content.rowHeightsCssPx.reduce((sum,height)=>sum+height,0);
               slide.nodes.push({...node,...table.node});model.version=2;
             }return;
-
 }
 
 // Only bounded, solid-color primitive geometry is converted to inline SVG.
 export function rotatedPresetArtwork(object,pr,xfrm,box,map,resolveColor,colorScheme,colorMap,themeDoc,uniqueKey){
   const tx=child(object,'txBody');
-  if(object.localName!=='sp'||['r','fld','br','t'].some(name=>all(tx,name).length)||num(xfrm,'flipH')||Math.abs(map.sx-map.sy)>1e-7)return null;
+  if(object.localName!=='sp'||['r','fld','br','t'].some(name=>all(tx,name).length)||transformFlag(xfrm,'flipH')||Math.abs(map.sx-map.sy)>1e-7)return null;
   const geometry=child(pr,'prstGeom'),shape=attr(geometry,'prst');
-  if(!['ellipse','downArrow','rightArrow','bentArrow'].includes(shape)||num(xfrm,'flipV')&&shape!=='bentArrow'||elements(geometry).some(n=>n.namespaceURI!==A||n.localName!=='avLst')||elements(geometry).length>1)return null;
+  if(!['ellipse','downArrow','rightArrow','bentArrow'].includes(shape)||transformFlag(xfrm,'flipV')&&shape!=='bentArrow'||elements(geometry).some(n=>n.namespaceURI!==A||n.localName!=='avLst')||elements(geometry).length>1)return null;
   const adjustments={adj1:shape==='bentArrow'?25000:50000,adj2:shape==='bentArrow'?25000:50000},seen=new Set();
   for(const guide of elements(child(geometry,'avLst'))){
     const name=attr(guide,'name'),formula=attr(guide,'fmla',''),match=/^val (-?\d+)$/.exec(formula);
@@ -221,9 +221,22 @@ export function rotatedPresetArtwork(object,pr,xfrm,box,map,resolveColor,colorSc
     const value=Number(match[1]);if(!Number.isSafeInteger(value)||value<0||value>2147483647)return null;
     seen.add(name);adjustments[name]=value;
   }
-  if(elements(pr).some(n=>!['xfrm','prstGeom','noFill','solidFill','gradFill','ln'].includes(n.localName)))return null;
+  // Empty effect lists add no appearance, but a real local or inherited
+  // effect must never disappear when the arrow is rebuilt as a preset.
+  const noAttrs=node=>[...(node?.attributes??[])].every(a=>a.namespaceURI==='http://www.w3.org/2000/xmlns/');
+  const emptyEffectList=node=>node?.namespaceURI===A&&node.localName==='effectLst'&&noAttrs(node)&&!elements(node).length&&!node.textContent.trim();
+  const effects=elements(pr).filter(n=>n.localName==='effectLst');
+  if(effects.length>1||effects.some(n=>!emptyEffectList(n))||elements(pr).some(n=>n.namespaceURI!==A||!['xfrm','prstGeom','noFill','solidFill','gradFill','ln','effectLst'].includes(n.localName)))return null;
   const style=child(object,'style'),effect=child(style,'effectRef');
-  if(effect&&num(effect,'idx')!==0)return null;
+  if(effect){
+    const raw=attr(effect,'idx','');
+    if(effect.namespaceURI!==A||!/^\d+$/.test(raw)||!Number.isSafeInteger(Number(raw))||elements(style).filter(n=>n.localName==='effectRef').length!==1)return null;
+    const index=Number(raw);
+    if(index){
+      const lists=all(themeDoc,'effectStyleLst'),list=lists[0],entry=elements(list)[index-1],parts=elements(entry);
+      if(lists.length!==1||list.namespaceURI!==A||entry?.namespaceURI!==A||entry.localName!=='effectStyle'||!noAttrs(entry)||parts.length!==1||!emptyEffectList(parts[0])||entry.textContent.trim())return null;
+    }
+  }
   const rgb=fill=>{
     const colors=elements(fill),c=colors[0];
     if(colors.length!==1||c.namespaceURI!==A||!['srgbClr','schemeClr'].includes(c.localName))return null;
@@ -288,12 +301,22 @@ export function rotatedPresetArtwork(object,pr,xfrm,box,map,resolveColor,colorSc
   if(['headEnd','tailEnd'].some(n=>child(line,n)&&attr(child(line,n),'type','none')!=='none'))return null;
   const lineFill=child(line,'solidFill'),lineNone=child(line,'noFill');
   if(Boolean(lineFill)===Boolean(lineNone))return null;
-  const stroke=lineNone?'none':child(pr,'ln')?rgb(lineFill):inheritedPaint(lineFill,child(style,'lnRef'));if(!stroke)return null;
+  // PptxGenJS writes no visible line as an explicit RGB color with alpha 0.
+  // Only the exact simple, local form can be treated like noFill safely.
+  const onlyAttrs=(node,names)=>[...(node?.attributes??[])].every(a=>a.namespaceURI==='http://www.w3.org/2000/xmlns/'||!a.namespaceURI&&names.includes(a.name));
+  const lineParts=elements(line),colors=elements(lineFill),transparentColor=colors[0],alpha=child(transparentColor,'alpha');
+  const transparentSolid=Boolean(lineFill&&child(pr,'ln')===line&&onlyAttrs(line,['w','cap','cmpd','algn'])&&lineParts.filter(n=>n.localName==='solidFill').length===1&&lineParts.filter(n=>n.localName==='prstDash').length<=1&&lineParts.every(n=>n.namespaceURI===A&&['solidFill','prstDash'].includes(n.localName))&&onlyAttrs(lineFill,[])&&colors.length===1&&transparentColor?.namespaceURI===A&&transparentColor.localName==='srgbClr'&&onlyAttrs(transparentColor,['val'])&&/^[a-f\d]{6}$/i.test(attr(transparentColor,'val',''))&&elements(transparentColor).length===1&&alpha?.namespaceURI===A&&onlyAttrs(alpha,['val'])&&attr(alpha,'val')==='0'&&!elements(alpha).length&&!lineFill.textContent.trim());
+  const invisibleLine=Boolean(lineNone)||transparentSolid;
+  const stroke=invisibleLine?'none':child(pr,'ln')?rgb(lineFill):inheritedPaint(lineFill,child(style,'lnRef'));if(!stroke)return null;
   const rawWidth=attr(line,'w','12700'),rawAngle=attr(xfrm,'rot','0');
   if(!/^\d+$/.test(rawWidth)||!/^[-]?\d+$/.test(rawAngle)||!Number.isSafeInteger(Number(rawWidth))||!Number.isSafeInteger(Number(rawAngle))||Math.abs(Number(rawAngle))>2147483647)return null;
-  const width=lineNone?0:px(Number(rawWidth))*map.sx,angle=Number(rawAngle)/60000%360;
-  const vector={shape,width:box.w,height:box.h,angle,fill,stroke,strokeWidth:width,...adjustments,...(gradient?{gradient}:{}),...(num(xfrm,'flipV')?{flipV:true}:{})};
+  // PowerPoint paints an opaque zero-width line as a device hairline. Only
+  // a simple solid arrow with an explicit, unambiguous outline is approximated.
+  const hairline=!invisibleLine&&Number(rawWidth)===0;
+  if(hairline&&(!['downArrow','rightArrow'].includes(shape)||!/^#[a-f\d]{6}$/i.test(fill)||child(pr,'ln')!==line||![...line.attributes].every(a=>a.namespaceURI==='http://www.w3.org/2000/xmlns/'||!a.namespaceURI&&['w','cap','cmpd','algn'].includes(a.name))||elements(line).filter(n=>n.localName==='solidFill').length!==1||elements(line).filter(n=>n.localName==='prstDash').length>1||elements(line).some(n=>n.namespaceURI!==A||!['solidFill','prstDash'].includes(n.localName))))return null;
+  const width=invisibleLine?0:hairline?1:px(Number(rawWidth))*map.sx,angle=Number(rawAngle)/60000%360;
+  const vector={shape,width:box.w,height:box.h,angle,fill,stroke,strokeWidth:width,...adjustments,...(gradient?{gradient}:{}),...(transformFlag(xfrm,'flipV')?{flipV:true}:{})};
   if(!validPresetVector(vector))return null;
   const artwork=presetVectorMarkup(vector),w=artwork.width,h=artwork.height;
-  return {svg:artwork.svg,vector,box:{x:box.x+box.w/2-w/2,y:box.y+box.h/2-h/2,w,h}};
+  return {svg:artwork.svg,vector,hairline,box:{x:box.x+box.w/2-w/2,y:box.y+box.h/2-h/2,w,h}};
 }

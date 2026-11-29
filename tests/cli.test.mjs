@@ -20,12 +20,21 @@ test('both CLI names provide the same commands and show the current name',async(
 test('converts both directions and refuses to overwrite',async t=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'slidehandoff-cli-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
  const input=path.join(dir,'input.html'),ppt=path.join(dir,'output.pptx'),html=path.join(dir,'output.html');await fs.writeFile(input,source);
- let result=run('convert',input,'--output',ppt,'--json');assert.equal(result.status,0,result.stderr || result.stdout);assert.equal(JSON.parse(result.stdout).status,'generated');
+ let result=run('convert',input,'--output',ppt,'--json');assert.equal(result.status,0,result.stderr || result.stdout);const report=JSON.parse(result.stdout);assert.equal(report.status,'generated');assert.match(report.logId,/^[0-9a-f-]{36}$/);assert.equal(report.logSaved,true);
  const bytes=await fs.readFile(ppt);assert.match(strFromU8(unzipSync(bytes)['ppt/slides/slide1.xml']),/Current text/);assert.equal(await fs.readFile(input,'utf8'),source);
  result=run('convert',input,'--output',ppt,'--json');assert.equal(result.status,1);assert.equal(JSON.parse(result.stdout).status,'failed');assert.deepEqual(await fs.readFile(ppt),bytes);
  result=run('convert',ppt,'--output',html,'--json');assert.equal(result.status,0,result.stderr || result.stdout);assert.match(await fs.readFile(html,'utf8'),/Current text/);
 });
 test('invalid invocation produces JSON and usage exit code',()=>{const result=run('convert','--json');assert.equal(result.status,2);assert.equal(JSON.parse(result.stdout).status,'failed');});
+test('oversized PPTX and HTML inputs report INPUT_LIMIT without creating an output',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'slidehandoff-cli-limit-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ for(const [extension,limit,outputExtension] of [['pptx',64,'html'],['html',16,'pptx']]){
+  const input=path.join(dir,`large.${extension}`),output=path.join(dir,`result.${outputExtension}`),handle=await fs.open(input,'w');
+  try{await handle.truncate(limit*1024*1024+1);}finally{await handle.close();}
+  const result=run('convert',input,'--output',output,'--json');
+  assert.equal(result.status,1,result.stderr||result.stdout);assert.equal(JSON.parse(result.stdout).code,'INPUT_LIMIT');await assert.rejects(fs.access(output));
+ }
+});
 test('asset symlinks are refused without creating output',async t=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'slidehandoff-cli-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
  const input=path.join(dir,'input.html'),out=path.join(dir,'out.pptx'),assets=path.join(dir,'assets');await fs.mkdir(assets);await fs.writeFile(input,source);await fs.mkdir(path.join(dir,'outside'));await fs.writeFile(path.join(dir,'outside','outside.css'),'p{}');

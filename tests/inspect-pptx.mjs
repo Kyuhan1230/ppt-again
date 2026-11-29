@@ -20,6 +20,8 @@ export async function inspectPptxIndependently(bytes,expectedSource=[]){
         const kind=node.localName==='graphicFrame'&&all(node,'tbl').length?'table':node.localName==='graphicFrame'&&all(node,'chart').length?'chart':node.localName==='grpSp'?'group':node.localName==='pic'?'image':node.localName==='cxnSp'||shape==='line'?'line':paragraphs.length&&text.length?'text':'shape';
         const object={id:Number(nv.getAttribute('id')),name:nv.getAttribute('name'),kind,tag:node.localName,parentId,order:objects.length,shape,text,runs,boxEmu:off&&ext?{x:Number(off.getAttribute('x')),y:Number(off.getAttribute('y')),w:Number(ext.getAttribute('cx')),h:Number(ext.getAttribute('cy'))}:null,lineWidthEmu:line?Number(line.getAttribute('w')):0,bodyPr:paragraphs.length?Object.fromEntries([...all(node,'bodyPr')[0].attributes].map(a=>[a.name,a.value])):null};
         object.lineOpacity=line&&!child(line,'noFill')?Number(all(line,'alpha')[0]?.getAttribute('val')??100000):0;
+        object.lineColor=line&&all(line,'srgbClr')[0]?.getAttribute('val')||null;
+        object.lineCap=line?.getAttribute('cap')||null;
         const fill=properties&&child(properties,'solidFill'),fillColor=fill&&child(fill,'srgbClr');
         object.fillColor=fillColor?.getAttribute('val')??null;
         object.fillOpacity=fillColor?Number(child(fillColor,'alpha')?.getAttribute('val')??100000):0;

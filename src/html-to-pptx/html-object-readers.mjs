@@ -1,5 +1,5 @@
 // Runs inside a script-disabled browser. This is repository-owned measurement code.
-export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,allowTableOverlay=false,nativeAliases=[],charts=[],tablesOnly=false,slideOffset=0}) {
+export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,allowTableOverlay=false,nativeAliases=[],charts=[],lineEffects=[],triangleTemplates={},tablesOnly=false,slideOffset=0}) {
   const editable=['editable-slides-v1','editable-slides-v2'].includes(profile),declared=editable||profile==='project-data-v1';
   const diagnostics=[];
   const issue=(code,message,slideId=null,nodeId=null,sourceRef=null)=>diagnostics.push({code,severity:'error',slideId,nodeId,sourceRef,message});
@@ -14,6 +14,7 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
   if(!roots.length){issue(sourceHadScripts&&!document.body.innerText.trim()?'SCRIPT_REQUIRED':'SLIDE_ROOT_REQUIRED','장표 영역을 자동으로 찾지 못했습니다. 고정 크기의 HTML 장표 또는 SVG 장표인지 확인해 주세요.');return {slides:[],measurements:[],diagnostics};}
   const round=v=>Math.round(v*10000)/10000;
   const visibleColor=c=>c!=='transparent'&&!/^rgba\(.*[, /]0\)$/.test(c);
+  const visibleOutline=st=>st.outlineStyle!=='none'&&parseFloat(st.outlineWidth)>0&&visibleColor(st.outlineColor);
   const fontAvailability=new Map(),customFonts=new Set();
   const familyName=s=>s.split(',')[0].trim().replace(/^["']|["']$/g,'');
   const fontAvailable=async(family)=>{
@@ -49,6 +50,7 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
       diagnostics.push({code:'SLIDE_ROOT_REQUIRED',severity:'error',reasonKey:'HTML_DECLARED_SLIDE_HIDDEN',
         slideId:id,slideNumber:slideOffset+slideIndex+1,nodeId:null,sourceRef:{slideId:id,path:root.dataset.sourcePath??selector},
         message:'장표 표식은 있지만 현재 화면에서 장표를 열 수 없습니다.'});
+      if(sourceHadScripts)issue('SCRIPT_REQUIRED','스크립트 없이 표시되는 장표 콘텐츠가 없습니다.',id);
       continue;
     }
       if(!width||!height) {issue('SLIDE_ROOT_REQUIRED','장표의 너비와 높이를 확인할 수 없습니다.',id,null,{slideId:id,path:root.dataset.sourcePath??selector});diagnostics.at(-1).slideNumber=slideOffset+slideIndex+1;continue;}
@@ -95,6 +97,7 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
       }
     };
     if(root.hasAttribute('data-animation-omitted'))diagnostics.push({code:'PPTX_ANIMATION_OMITTED',severity:'warning',slideId:id,nodeId:null,sourceRef:null,message:'애니메이션과 화면 전환은 정적 HTML에서 재현되지 않습니다.'});
+    if(root.hasAttribute('data-pptx-transition'))diagnostics.push({code:'PPTX_TRANSITION_NATIVE_PRESERVED',severity:'warning',slideId:id,nodeId:null,sourceRef:null,message:'화면 전환은 HTML에서 재생되지 않지만 PowerPoint로 다시 저장하면 복원됩니다.'});
     if(editable&&[...root.children].some(e=>!e.hasAttribute('data-source-id')))issue('UNSUPPORTED_OBJECT','객체 표식이 없는 장표 콘텐츠가 있습니다.',id);
     const hiddenByOpacity=el=>{for(let p=el;p;p=p.parentElement)if(Number(getComputedStyle(p).opacity)===0)return true;return false;};
     const plainStyle=st=>({fontFamily:familyName(st.fontFamily),fontSize:parseFloat(st.fontSize),fontWeight:Number(st.fontWeight)||400,fontStyle:st.fontStyle,...(st.fontKerning==='none'?{disableKerning:true}:{}),color:st.color,align:st.textAlign,lineHeight:st.lineHeight,whiteSpace:st.whiteSpace,
@@ -130,7 +133,21 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
       }
       return runs.filter(r=>r.text.length);
     };
-    const paragraphFromDom=(element,items,{first,last})=>{
+    const latinBreakFromDom=async(element,text)=>{
+      if(!editable)return undefined;
+      const encoded=element.getAttribute('data-pptx-latin-line-break');
+      if(!encoded||encoded.length>4096||typeof text!=='string'||text.length>32768||!globalThis.crypto?.subtle)return undefined;
+      try{
+        const source=JSON.parse(encoded),keys=['version','value','textHash','whiteSpace'];
+        if(!source||typeof source!=='object'||Array.isArray(source)||Object.keys(source).length!==keys.length||!keys.every(key=>Object.hasOwn(source,key))||source.version!==2||typeof source.value!=='boolean'||!/^[a-f0-9]{64}$/.test(source.textHash??'')||!['pre','pre-wrap'].includes(source.whiteSpace))return undefined;
+        const elements=[element,...element.querySelectorAll('*')].filter(item=>!item.closest('[data-pptx-list-marker],[data-pptx-hanging-punct],[data-pptx-empty]'));
+        if(elements.some(item=>{const css=getComputedStyle(item);return css.whiteSpace!==source.whiteSpace||css.wordBreak!=='normal'||css.overflowWrap!=='normal'||css.lineBreak!=='auto'||css.hyphens!=='manual'||css.textWrapStyle&&css.textWrapStyle!=='auto';}))return undefined;
+        const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+        if([...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,'0')).join('')!==source.textHash)return undefined;
+        return source.value;
+      }catch{return undefined;}
+    };
+    const paragraphFromDom=async(element,items,{first,last})=>{
       const cs=getComputedStyle(element),type=element.dataset.pptxBulletType,marker=items.find(r=>r.marker);
       let bullet;
       const hasText=items.some(r=>!r.marker&&r.text.trim());
@@ -163,7 +180,8 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
         }
       }catch{}}
       let sourceEnd;if(element.dataset.pptxSourceEnd){try{sourceEnd=JSON.parse(element.dataset.pptxSourceEnd);}catch{sourceEnd={mode:'invalid'};}}
-      return {beforePx:parseFloat(cs.paddingTop),afterPx:parseFloat(cs.paddingBottom),leftPx:parseFloat(cs.paddingLeft),rightPx:parseFloat(cs.paddingRight),indentPx:parseFloat(cs.textIndent),lineHeight:cs.lineHeight,align:({start:'left',end:'right'})[cs.textAlign]??cs.textAlign,runs:items,...(bullet?{bullet}:{}),...(sourceSpacing?{sourceSpacing}:{}),...(sourceEnd?{sourceEnd}:{}),...(element.dataset.pptxHangingPunctuation==='1'?{hangingPunct:true}:{})};
+      const latinLineBreak=await latinBreakFromDom(element,items.map(item=>item.text).join(''));
+      return {beforePx:parseFloat(cs.paddingTop),afterPx:parseFloat(cs.paddingBottom),leftPx:parseFloat(cs.paddingLeft),rightPx:parseFloat(cs.paddingRight),indentPx:parseFloat(cs.textIndent),lineHeight:cs.lineHeight,align:({start:'left',end:'right'})[cs.textAlign]??cs.textAlign,runs:items,...(bullet?{bullet}:{}),...(sourceSpacing?{sourceSpacing}:{}),...(sourceEnd?{sourceEnd}:{}),...(latinLineBreak!==undefined?{latinLineBreak}:{}),...(element.dataset.pptxHangingPunctuation==='1'?{hangingPunct:true}:{})};
     };
     const simpleListBefore=element=>{
       if(element.tagName!=='LI'||getComputedStyle(element).listStyleType!=='none')return null;
@@ -225,6 +243,46 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
     };
     const measureTable=async(table,box,at)=>{
       const rows=[...table.rows],tableStyle=getComputedStyle(table);
+      // A stylesheet !important rule can override an unchanged inline width
+      // even when both values are rounded to the same computed pixel width.
+      const widthRules=[],tableRules=[],ancestorRules=[];let inaccessibleRules=false,customFontFace=false;
+      // Only the non-text layout declarations emitted by exportHtml are safe
+      // on ancestors. Any other declaration may affect inherited rendering.
+      const generatedAncestorRule=rule=>{
+        const selector=rule.selectorText.replace(/\s+/g,''),names=[...rule.style];
+        const allowed=selector==='html,body'?/^(?:margin|padding)(?:-|$)/:selector==='body'?/^(?:padding|background)(?:-|$)/:selector==='.slide-view'?/^(?:width$|margin(?:-|$)|overflow(?:-|$))/:selector==='section[data-slide]'?/^will-change$/:null;
+        return Boolean(allowed)&&names.every(name=>allowed.test(name));
+      };
+      const generatedAncestorInline=element=>{
+        const names=[...element.style];if(!names.length)return true;
+        if(element===root)return names.every(name=>/^(?:position$|width$|height$|background(?:-|$)|transform(?:-origin)?$|overflow(?:-|$))/.test(name));
+        if(element.classList.contains('slide-view')&&element.parentElement===document.body)return names.every(name=>['max-width','aspect-ratio'].includes(name));
+        return false;
+      };
+      const scanRules=rules=>{for(const rule of rules){
+        if(rule.constructor.name==='CSSMediaRule'&&!matchMedia(rule.conditionText).matches)continue;
+        if(rule.constructor.name==='CSSSupportsRule'&&!CSS.supports(rule.conditionText))continue;
+        if(rule.style&&rule.selectorText){
+          const logical={top:'block-start',bottom:'block-end',left:'inline-start',right:'inline-end'};
+          const sides=['top','right','bottom','left'].filter(name=>['all',`border-${name}-width`,`border-${logical[name]}-width`].some(prop=>rule.style.getPropertyPriority(prop)==='important'));
+          if(sides.length)widthRules.push({selector:rule.selectorText,sides});
+          const generatedDefault=rule.selectorText==='*'&&rule.style.cssText.replace(/\s+/g,'')==='font-synthesis:weightstyle;';
+          if(rule.style.length&&!generatedDefault){tableRules.push(rule.selectorText);if(!generatedAncestorRule(rule))ancestorRules.push(rule.selectorText);}
+        }
+        if(rule.constructor.name==='CSSFontFaceRule'){
+          const face=rule.style.getPropertyValue('font-family'),src=rule.style.getPropertyValue('src');
+          const selfLocal=face&&src===`local(${face})`&&['400','normal'].includes(rule.style.getPropertyValue('font-weight'))&&rule.style.getPropertyValue('font-style')==='normal'&&[...rule.style].every(name=>['font-family','src','font-weight','font-style'].includes(name));
+          if(!selfLocal)customFontFace=true;
+        }
+        if(rule.cssRules)scanRules(rule.cssRules);
+        if(rule.styleSheet)scanRules(rule.styleSheet.cssRules);
+      }};
+      for(const sheet of document.styleSheets)try{scanRules(sheet.cssRules);}catch{inaccessibleRules=true;}
+      const inlineBorderWidthWins=(cell,name)=>{
+        if(cell.style.getPropertyPriority(`border-${name}-width`)==='important')return true;
+        if(inaccessibleRules)return false;
+        return widthRules.every(rule=>{if(!rule.sides.includes(name))return true;try{return !cell.matches(rule.selector);}catch{return false;}});
+      };
       const nativeCellList=cell=>cell&&['TD','TH'].includes(cell.tagName)&&cell.children.length===1&&['UL','OL'].includes(cell.firstElementChild.tagName)&&![...cell.childNodes].some(node=>node.nodeType===3&&node.textContent.trim())?cell.firstElementChild:null;
       if(!rows.length||rows.length>100||rows.reduce((n,row)=>n+row.cells.length,0)>2000){at('INPUT_INVALID','표는 100행·50열·2000셀, 문서는 10000셀 이내여야 합니다.');return null;}
       if(table.querySelector('table')||[...table.querySelectorAll('*')].some(e=>!['THEAD','TBODY','TFOOT','TR','TH','TD','COLGROUP','COL','DIV','SPAN','BR','B','I','STRONG','EM','U','SMALL','UL','OL','LI'].includes(e.tagName)||['UL','OL','LI'].includes(e.tagName)&&!nativeCellList(e.closest('td,th'))?.contains(e))){at('UNSUPPORTED_OBJECT','중첩 표·그림·입력 요소·캡션은 일반 표에 넣을 수 없습니다.');return null;}
@@ -274,7 +332,7 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
         const validPeriod=paragraphPeriod&&cs.display==='inline-block'&&parseFloat(cs.width)===0&&!visibleColor(cs.backgroundColor)&&sides.every(side=>parseFloat(cs[`padding${side}`])===0&&parseFloat(cs[`margin${side}`])===0);
         if(['SPAN','B','I','STRONG','EM','U','SMALL'].includes(element.tagName)&&!validParagraph&&!validMarker&&!validPeriod&&(visibleColor(cs.backgroundColor)&&!highlightedRun||sides.some(side=>parseFloat(cs[`padding${side}`])>0||parseFloat(cs[`margin${side}`])!==0)||cs.display!=='inline'&&!simpleCellBlocks(element.parentElement)))at('UNSUPPORTED_OBJECT','셀 안의 별도 배경·여백·블록 배치는 아직 지원하지 않습니다.');
         if(['COL','COLGROUP'].includes(element.tagName)&&visibleColor(cs.backgroundColor))at('UNSUPPORTED_OBJECT','열 배경은 셀 배경으로 지정해 주세요.');
-        for(const pseudo of ['::before','::after']){const ps=getComputedStyle(element,pseudo);if(['none','normal','""'].includes(ps.content))continue;let glyph='';try{glyph=JSON.parse(ps.content);}catch{}const arrow=['TD','TH'].includes(element.tagName)&&/^[→←↑↓❯❮]$/u.test(glyph)&&ps.position==='absolute'&&ps.display==='block'&&ps.transform==='none'&&ps.filter==='none'&&ps.clipPath==='none'&&ps.textShadow==='none'&&Number(ps.opacity)===1&&!visibleColor(ps.backgroundColor)&&ps.backgroundImage==='none'&&sides.every(side=>parseFloat(ps[`padding${side}`])===0&&parseFloat(ps[`border${side}Width`])===0);at('UNSUPPORTED_OBJECT',arrow?'표의 장식 화살표는 배경 그림에 보존합니다.':'표의 생성 콘텐츠를 명시적인 셀 문구로 넣어 주세요.');}
+        for(const pseudo of ['::before','::after']){const ps=getComputedStyle(element,pseudo);if(['none','normal'].includes(ps.content)||ps.display==='none'||ps.visibility==='hidden'||Number(ps.opacity)===0)continue;if(ps.content==='""'&&!visibleColor(ps.backgroundColor)&&ps.backgroundImage==='none'&&ps.borderImageSource==='none'&&!visibleOutline(ps)&&ps.boxShadow==='none'&&sides.every(side=>!parseFloat(ps[`border${side}Width`])||!visibleColor(ps[`border${side}Color`])))continue;let glyph='';try{glyph=JSON.parse(ps.content);}catch{}const arrow=['TD','TH'].includes(element.tagName)&&/^[→←↑↓❯❮]$/u.test(glyph)&&ps.position==='absolute'&&ps.display==='block'&&ps.transform==='none'&&ps.filter==='none'&&ps.clipPath==='none'&&ps.textShadow==='none'&&Number(ps.opacity)===1&&!visibleColor(ps.backgroundColor)&&ps.backgroundImage==='none'&&ps.borderImageSource==='none'&&!visibleOutline(ps)&&sides.every(side=>parseFloat(ps[`padding${side}`])===0&&parseFloat(ps[`border${side}Width`])===0);at('UNSUPPORTED_OBJECT',arrow?'표의 장식 화살표는 배경 그림에 보존합니다.':'표의 생성 콘텐츠를 명시적인 셀 문구로 넣어 주세요.');}
       }
       const occupied=Array.from({length:rows.length},()=>Array(50).fill(false)),starts=[];let columns=0;
       for(const [row,tr] of rows.entries()){
@@ -320,18 +378,20 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
             if(reserve>style.padding.left+.1)at('UNSUPPORTED_OBJECT','표 셀의 글머리 위치를 표시할 여백이 부족합니다.');
             else if(reserve>0){style.padding.left-=reserve;for(const p of listMeasure.paragraphs)p.leftPx+=reserve;}
           }
-          const paragraphs=generatedParagraphs?[...cell.children].map((e,index,all)=>{
+          const paragraphs=generatedParagraphs?await Promise.all([...cell.children].map(async(e,index,all)=>{
             const parts=textRuns(e),placeholder=e.lastElementChild;let value=e.innerText;
             if(placeholder?.tagName==='BR'&&placeholder.hasAttribute('data-pptx-empty')&&value.endsWith('\n'))value=value.slice(0,-1);
             const items=parts.length?parts:[{text:'',style:plainStyle(getComputedStyle(e))}];
-            return {element:e,parts,text:value,format:paragraphFromDom(e,items,{first:index===0,last:index===all.length-1})};
-          }):listMeasure?listMeasure.paragraphs.map(format=>({element:list,parts:format.runs,text:format.runs.map(part=>part.text).join(''),format})):null;
+            return {element:e,parts,text:value,format:await paragraphFromDom(e,items,{first:index===0,last:index===all.length-1})};
+          })):listMeasure?listMeasure.paragraphs.map(format=>({element:list,parts:format.runs,text:format.runs.map(part=>part.text).join(''),format})):null;
           const runs=paragraphs?paragraphs.flatMap(({element,parts},i)=>{const separator={text:'\n',style:parts[0]?.style??plainStyle(getComputedStyle(element))};return i?[separator,...parts]:parts;}):simpleCellBlocks(cell)?[...cell.children].flatMap((e,i)=>{const parts=textRuns(e);return i&&parts.length?[{text:'\n',style:parts[0].style},...parts]:parts;}):textRuns(cell);
           const text=paragraphs?paragraphs.map(p=>p.text).join('\n'):cell.innerText;
           if(generatedParagraphs&&!diagnostics.some(d=>d.code==='PARAGRAPH_SPACING_APPROXIMATED'&&d.slideId===id&&d.nodeId===table.dataset.sourceId))diagnostics.push({code:'PARAGRAPH_SPACING_APPROXIMATED',reasonKey:'HTML_PPTX_PARAGRAPH_LAYOUT_APPROXIMATED',severity:'warning',slideId:id,nodeId:table.dataset.sourceId,sourceRef:{slideId:id,elementId:table.dataset.sourceId},message:'표 문단의 들여쓰기와 간격은 PPT로 다시 저장할 때 일부 달라질 수 있습니다.'});
           for(const side of ['top','right','bottom','left']){
             const encoded=cell.getAttribute(`data-pptx-inset-${side}`);if(encoded===null)continue;
-            const inset=Number(encoded),borderWidth=parseFloat(cs[`border${side[0].toUpperCase()+side.slice(1)}Width`]);
+            const sideName=side[0].toUpperCase()+side.slice(1),inset=Number(encoded),borderWidth=parseFloat(cs[`border${sideName}Width`]);
+            const original=/^(\d+(?:\.\d+)?) #[a-f\d]{6}$/i.exec(cell.getAttribute(`data-pptx-native-border-${side}`)??'');
+            if(borderWidth===0&&cs[`border${sideName}Style`]==='none'&&original&&Number(original[1])>0&&Number(original[1])<=2112&&Number.isFinite(inset)&&inset>=0&&inset<=Math.max(1,Math.floor(Number(original[1])))/2)continue;
             if(!Number.isFinite(inset)||inset<0||inset>borderWidth/2){at('INPUT_INVALID','표 셀의 테두리 보정 값이 잘못되었습니다.');continue;}
             style.padding[side]+=inset;
           }
@@ -358,19 +418,43 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
             const encoded=cell.getAttribute(`data-pptx-native-border-${name}`);
             if(encoded!==null){
               const match=/^(\d+(?:\.\d+)?) (#[a-f\d]{6})$/i.exec(encoded),original=Number(match?.[1]);
-              if(!match||!Number.isFinite(original)||original<.25||original>.5)at('INPUT_INVALID','표 원본 테두리 정보가 잘못되었습니다.');
+              if(!match||!Number.isFinite(original)||original<=0||original>2112)at('INPUT_INVALID','표 원본 테두리 정보가 잘못되었습니다.');
               else if(borderStyle==='solid'){
-                const authored=parseFloat(cell.style[`border${side}Width`]);if(Number.isFinite(authored)&&Math.abs(authored-original)<.00001)width=original;
+                const authored=cell.style[`border${side}Width`],authoredPx=/^(?:\d+(?:\.\d+)?|\.\d+)px$/i.test(authored)?Number.parseFloat(authored):NaN;
+                if(borderSource===cs&&Number.isFinite(authoredPx)&&Math.abs(authoredPx-original)<.00001&&inlineBorderWidthWins(cell,name))width=original;
                 const actual=/^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)$/.exec(color),expected=[1,3,5].map(i=>parseInt(match[2].slice(i,i+2),16));
-                if(actual&&expected.every((value,i)=>Number(actual[i+1])===value)&&Math.abs(Number(actual[4])-.5)<.00001)color=match[2].toLowerCase();
+                if(original>=.25&&original<=.5&&actual&&expected.every((value,i)=>Number(actual[i+1])===value)&&Math.abs(Number(actual[4])-.5)<.00001)color=match[2].toLowerCase();
               }
             }
             style.borders[name]={color,width,style:width?'solid':'none'};
           }
           for(const family of new Set([style.fontFamily,...runs.map(r=>r.style.fontFamily)]))if(!await fontAvailable(family))at('FONT_UNAVAILABLE',`표 글꼴을 사용할 수 없습니다: ${family}`);
-          cells.push({row,col,rowSpan,colSpan,text,runs,...(paragraphs?{paragraphs:paragraphs.map(p=>p.format)}:{}),style});
+          const latinLineBreak=paragraphs?undefined:await latinBreakFromDom(cell,text);
+          cells.push({row,col,rowSpan,colSpan,text,runs,...(paragraphs?{paragraphs:paragraphs.map(p=>p.format)}:{}),...(latinLineBreak!==undefined?{latinLineBreak}:{}),style});
       }
-      return {rows:rows.length,columns,columnWidthsCssPx:xCuts.slice(1).map((v,i)=>round(v-xCuts[i])),rowHeightsCssPx:yCuts.slice(1).map((v,i)=>round(v-yCuts[i])),cells};
+      let rowHeightsCssPx=yCuts.slice(1).map((v,i)=>round(v-yCuts[i]));
+      // The browser can redistribute percentage row heights to meet its own
+      // minimum content sizes even when the table's total height is unchanged.
+      // Restore the original grid only while the rendered table is untouched.
+      if(editable&&!inaccessibleRules&&!customFontFace&&table.hasAttribute('data-pptx-table-grid'))try{
+        const saved=JSON.parse(table.getAttribute('data-pptx-table-grid'));
+        const valid=saved?.version===1&&Number.isFinite(saved.width)&&Number.isFinite(saved.height)&&Array.isArray(saved.rows)&&saved.rows.length===rows.length&&saved.rows.every(value=>Number.isFinite(value)&&value>0)&&/^[a-f0-9]{64}$/.test(saved.fingerprint??'')&&Math.abs(saved.width-box.w)<=.05&&Math.abs(saved.height-box.h)<=.05&&Math.abs(saved.rows.reduce((a,b)=>a+b,0)-box.h)<=.05;
+        const ancestors=[];for(let parent=table.parentElement;parent;parent=parent.parentElement)ancestors.push(parent);
+        const affected=ancestors.some(element=>!generatedAncestorInline(element))||tableRules.some(selector=>{
+          const pseudo=/::[a-z-]+|:(?:before|after|first-line|first-letter)\b/i.test(selector);
+          const target=pseudo?selector.replace(/::[a-z-]+(?:\([^)]*\))?|:(?:before|after|first-line|first-letter)\b/gi,'').trim():selector;
+          if(!target)return true;
+          try{return [table,...table.querySelectorAll('*'),...(pseudo?ancestors:[])].some(element=>element.matches(target));}catch{return true;}
+        })||ancestorRules.some(selector=>{try{return ancestors.some(element=>element.matches(selector));}catch{return true;}});
+        if(valid&&!affected){
+          const copy=table.cloneNode(true);for(const element of copy.querySelectorAll('[data-source-path]'))element.removeAttribute('data-source-path');
+          const grid={version:saved.version,width:saved.width,height:saved.height,rows:saved.rows};
+          const bytes=new TextEncoder().encode(`${JSON.stringify(grid)}\n${table.getAttribute('style')}\n${copy.innerHTML}`),digest=await crypto.subtle.digest('SHA-256',bytes);
+          const actual=[...new Uint8Array(digest)].map(value=>value.toString(16).padStart(2,'0')).join('');
+          if(actual===saved.fingerprint)rowHeightsCssPx=saved.rows;
+        }
+      }catch{/* Unverifiable metadata never overrides the visible table. */}
+      return {rows:rows.length,columns,columnWidthsCssPx:xCuts.slice(1).map((v,i)=>round(v-xCuts[i])),rowHeightsCssPx,cells};
     };
     const initialLayout=elements.map(boxOf);
     const lineMetrics=(el,ownListOnly=false)=>{
@@ -395,19 +479,348 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
       const text=document.createTextNode(value),marker=document.createElement('span');marker.style.cssText='all:initial!important;display:inline-block!important;width:0!important;height:0!important;vertical-align:baseline!important';probe.append(text,marker);document.body.append(probe);
       const range=document.createRange();range.selectNode(text);const result=round((rect.top-rr.top)/renderScale+marker.getBoundingClientRect().top-range.getBoundingClientRect().top);probe.remove();return result;
     };
-    // Readers run in the same page and share the single traversal’s ID,
-    // order, text ownership and resource accounting. Input stays data.
-    function readVisualStyle({el,st,kind,style,box,at}){
+    for(const [index,el] of elements.entries()) {
+      if(['STYLE','SCRIPT','LINK','META','BR'].includes(el.tagName)||el.parentElement?.closest('svg')||el.closest('svg')&&el.tagName.toLowerCase()!=='svg')continue;
+      if(el.closest('table')&&el.closest('table')!==el)continue;
+      if(el.closest('figure[data-chart-id]')&&el.closest('figure[data-chart-id]')!==el)continue;
+      const st=getComputedStyle(el);if(st.display==='none'||st.visibility==='hidden'||hiddenByOpacity(el))continue;
+      const sourceId=declared?el.dataset.sourceId:null;
+      const nodeId=sourceId||el.id||`node-${index+1}`,sourceRef={slideId:id,...(sourceId?{elementId:sourceId}:{path:el.dataset.sourcePath??`node[${index}]`})};
+      const at=(code,msg)=>issue(code,msg,id,nodeId,sourceRef);
+      const warnBulletLayout=()=>diagnostics.push({code:'PARAGRAPH_SPACING_APPROXIMATED',reasonKey:'HTML_PPTX_BULLET_LAYOUT_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'브라우저와 PowerPoint의 글머리 모양·크기·위치가 다를 수 있습니다. PPT에서 확인해 주세요.'});
+      if(el.hasAttribute('data-placeholder-marker'))diagnostics.push({code:'SOURCE_PLACEHOLDER_PRESENT',severity:'warning',slideId:id,nodeId,sourceRef,message:'이 HTML에는 원본에서 변환하지 못한 객체의 표시가 있습니다. 다시 만든 PPT에는 상세 설명이 포함되지 않으므로 원본과 비교해 보완해 주세요.'});
+      if(el.hasAttribute('data-duotone-baked'))diagnostics.push({code:'PPTX_IMAGE_DUOTONE_BAKED',severity:'warning',slideId:id,nodeId,sourceRef,message:'듀오톤 색상 효과를 그림에 적용했습니다. 효과를 별도 설정으로 편집할 수 없습니다.'});
+      if(el.hasAttribute('data-snip-background'))diagnostics.push({code:'PPTX_SHAPE_IMAGE_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'잘린 모서리 배경은 그림이며 글자는 별도로 편집할 수 있습니다.'});
+      if(el.hasAttribute('data-pptx-outer-shadow')&&st.boxShadow!=='none')diagnostics.push({code:'PPTX_SHADOW_OMITTED',reasonKey:'HTML_PPTX_SHADOW_OMITTED',severity:'warning',slideId:id,nodeId,sourceRef,message:'HTML의 바깥 그림자는 PPT로 다시 저장할 때 빠집니다.'});
+      if(el.hasAttribute('data-preset-vector'))diagnostics.push({code:'PPTX_SHAPE_IMAGE_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'HTML에서는 SVG 도형을 편집할 수 있지만, 다시 만든 PPT에서는 그림으로 저장되어 개별 편집할 수 없습니다.'});
+      if(el.dataset.kind==='text'&&el.querySelector('[data-pptx-paragraph]'))diagnostics.push({code:'PARAGRAPH_SPACING_APPROXIMATED',reasonKey:'HTML_PPTX_PARAGRAPH_LAYOUT_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'HTML의 문단별 간격과 정렬은 PPT로 다시 저장할 때 일부 달라질 수 있습니다.'});
+      if(['CANVAS','IFRAME','VIDEO','AUDIO','OBJECT','EMBED'].includes(el.tagName)){at('UNSUPPORTED_OBJECT',`${el.tagName} 객체는 지원하지 않습니다.`);continue;}
+      if(profile!=='project-data-v1'&&((el!==root&&st.transform!=='none')||st.filter!=='none'||st.perspective!=='none'||st.clipPath!=='none'||st.animationName!=='none'))at('UNSUPPORTED_OBJECT','객체의 CSS 변환·필터·클리핑·애니메이션을 지원하지 않습니다.');
+      if(st.boxShadow!=='none'&&!el.hasAttribute('data-pptx-outer-shadow'))at('UNSUPPORTED_OBJECT','CSS 상자 그림자는 아직 보존할 수 없습니다.');
+      // A rotated SVG image using lighten has a separately verified raster
+      // fallback. Other blend and mask effects must not silently disappear.
+      const svgChild=el.children.length===1&&el.firstElementChild?.localName==='svg'?el.firstElementChild:null;
+      const svgImage=svgChild?.children.length===1&&svgChild.firstElementChild?.localName==='image'?svgChild.firstElementChild:null;
+      const imageMatrix=svgImage?.getCTM();
+      const svgBlend=st.mixBlendMode==='lighten'&&svgImage&&imageMatrix&&(Math.abs(imageMatrix.b)>1e-6||Math.abs(imageMatrix.c)>1e-6)&&!visibleColor(st.backgroundColor)&&st.backgroundImage==='none'&&!['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0)&&![...el.childNodes].some(node=>node.nodeType===Node.TEXT_NODE&&node.data.trim());
+      if(st.mixBlendMode!=='normal'&&!svgBlend||st.maskImage&&st.maskImage!=='none'||st.webkitMaskImage&&st.webkitMaskImage!=='none'||st.backdropFilter&&st.backdropFilter!=='none'||st.webkitBackdropFilter&&st.webkitBackdropFilter!=='none'||st.backgroundBlendMode.split(',').some(value=>value.trim()!=='normal'))at('UNSUPPORTED_OBJECT','CSS 마스크 또는 합성 효과는 아직 보존할 수 없습니다.');
+      // CSS applies opacity after composing direct text with the element's paint.
+      // Separate PPT text and fill/outline alpha cannot reproduce that overlap.
+      const paintedDirectText=[...el.childNodes].some(child=>child.nodeType===Node.TEXT_NODE&&child.data.trim())&&
+        (visibleColor(st.backgroundColor)||st.backgroundImage!=='none'||visibleOutline(st)||
+         ['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0&&!['none','hidden'].includes(st[`border${side}Style`])&&visibleColor(st[`border${side}Color`])));
+      if(Number(st.opacity)<1&&(el.children.length||paintedDirectText))at('UNSUPPORTED_OBJECT','글자와 배경을 함께 합성하는 투명도는 지원하지 않습니다.');
+      if(st.backgroundClip==='text')at('UNSUPPORTED_OBJECT','글자 윤곽으로 자르는 배경은 지원하지 않습니다.');
+      for(const pseudo of ['::before','::after']){
+        const ps=getComputedStyle(el,pseudo);if(['none','normal'].includes(ps.content)||ps.display==='none'||ps.visibility==='hidden'||Number(ps.opacity)===0)continue;
+        if(ps.content==='""'){
+          const sides=['Top','Right','Bottom','Left'],hasPaint=visibleColor(ps.backgroundColor)||ps.backgroundImage!=='none'||ps.borderImageSource!=='none'||visibleOutline(ps)||ps.boxShadow!=='none'||sides.some(side=>parseFloat(ps[`border${side}Width`])>0&&visibleColor(ps[`border${side}Color`]));
+          if(!hasPaint)continue;
+          const ancestors=[];for(let parent=el;parent&&parent!==root.parentElement;parent=parent.parentElement)ancestors.push(parent);
+          const borders=sides.map(side=>({side,width:parseFloat(ps[`border${side}Width`])||0,color:ps[`border${side}Color`],style:ps[`border${side}Style`]})),visible=borders.filter(border=>border.width>0&&visibleColor(border.color));
+          const corners=['TopLeft','TopRight','BottomRight','BottomLeft'].map(corner=>ps[`border${corner}Radius`]),square=corners.every(radius=>parseFloat(radius)===0);
+          const rectangle=square&&visibleColor(ps.backgroundColor)&&borders.every(border=>border.width===0);
+          const ellipse=corners.every(radius=>radius==='50%')&&borders[0].width>0&&borders[0].style==='solid'&&visibleColor(borders[0].color)&&borders.every(border=>border.width===borders[0].width&&border.color===borders[0].color&&border.style===borders[0].style)&&(!visibleColor(ps.backgroundColor)||ps.backgroundClip==='border-box');
+          const edge=square&&!visibleColor(ps.backgroundColor)&&visible.length===1&&visible[0].style==='solid'&&borders.every(border=>border===visible[0]||border.width===0)?visible[0]:null;
+          const supported=!declared&&ps.position==='absolute'&&ps.display==='block'&&ps.transform==='none'&&ps.filter==='none'&&ps.clipPath==='none'&&ps.mixBlendMode==='normal'&&ps.boxShadow==='none'&&ps.backgroundImage==='none'&&ps.borderImageSource==='none'&&!visibleOutline(ps)&&['auto','0'].includes(ps.zIndex)&&Number(ps.opacity)===1&&(rectangle||ellipse||edge)&&sides.every(side=>parseFloat(ps[`padding${side}`])===0&&parseFloat(ps[`margin${side}`])===0)&&ancestors.every(parent=>Number(getComputedStyle(parent).opacity)===1);
+          if(!supported){at('UNSUPPORTED_OBJECT',`CSS ${pseudo} 장식을 편집 가능한 도형으로 표현할 수 없습니다.`);continue;}
+          const probe=document.createElement('span');probe.style.cssText='all:initial!important;position:absolute!important;display:block!important;pointer-events:none!important';
+          for(const prop of ['top','right','bottom','left','width','height','box-sizing',...sides.flatMap(side=>[`border-${side.toLowerCase()}-width`,`border-${side.toLowerCase()}-style`])])probe.style.setProperty(prop,ps.getPropertyValue(prop),'important');
+          el.append(probe);const rect=probe.getBoundingClientRect(),containingBlock=probe.offsetParent;let box={x:round((rect.x-rr.x)/renderScale),y:round((rect.y-rr.y)/renderScale),w:round(rect.width/renderScale),h:round(rect.height/renderScale)};probe.remove();
+          // The slide itself clips native shapes. For nested rectangular clips,
+          // capture only the isolated decoration on a transparent surface.
+          const clip={left:rect.left,top:rect.top,right:rect.right,bottom:rect.bottom};let unsafeClip=false;
+          if(!containingBlock||containingBlock!==root&&!root.contains(containingBlock)){at('UNSUPPORTED_OBJECT',`CSS ${pseudo}의 기준 위치를 확인할 수 없습니다.`);continue;}
+          for(let parent=containingBlock;parent&&parent!==root;parent=parent.parentElement){
+            const cs=getComputedStyle(parent),r=parent.getBoundingClientRect(),x=['hidden','clip','scroll','auto'].includes(cs.overflowX),y=['hidden','clip','scroll','auto'].includes(cs.overflowY);
+            if(x){clip.left=Math.max(clip.left,r.left+parseFloat(cs.borderLeftWidth)*renderScale);clip.right=Math.min(clip.right,r.right-parseFloat(cs.borderRightWidth)*renderScale);}
+            if(y){clip.top=Math.max(clip.top,r.top+parseFloat(cs.borderTopWidth)*renderScale);clip.bottom=Math.min(clip.bottom,r.bottom-parseFloat(cs.borderBottomWidth)*renderScale);}
+            if((x||y)&&['TopLeft','TopRight','BottomRight','BottomLeft'].some(corner=>parseFloat(cs[`border${corner}Radius`])!==0))unsafeClip=true;
+          }
+          const clipped=clip.left>rect.left+.05||clip.top>rect.top+.05||clip.right<rect.right-.05||clip.bottom<rect.bottom-.05;
+          if(box.w<=0||box.h<=0||ellipse&&(box.w<=borders[0].width||box.h<=borders[0].width)||clipped&&(!ellipse||unsafeClip)){at('UNSUPPORTED_OBJECT',`CSS ${pseudo} 장식의 크기나 잘린 영역을 표현할 수 없습니다.`);continue;}
+          if(clip.right<=clip.left||clip.bottom<=clip.top)continue;
+          if(edge)box=edge.side==='Top'?{x:box.x,y:box.y,w:box.w,h:edge.width}:edge.side==='Right'?{x:box.x+box.w-edge.width,y:box.y,w:edge.width,h:box.h}:edge.side==='Bottom'?{x:box.x,y:box.y+box.h-edge.width,w:box.w,h:edge.width}:{x:box.x,y:box.y,w:edge.width,h:box.h};
+          const stacking=[];for(let parent=el;parent&&parent!==root;parent=parent.parentElement){const cs=getComputedStyle(parent),container=parent.parentElement&&getComputedStyle(parent.parentElement);if(cs.zIndex!=='auto'&&(cs.position!=='static'||/^(inline-)?(grid|flex)$/.test(container?.display)))stacking.push(Number(cs.zIndex));}
+          if(stacking.length>1){at('UNSUPPORTED_OBJECT','중첩된 CSS 겹침 문맥은 지원하지 않습니다.');continue;}
+          const pseudoId=`${nodeId}::generated-${pseudo.slice(2)}`;if(seen.has(pseudoId)){at('INPUT_INVALID','중복 객체 ID입니다.');continue;}seen.add(pseudoId);
+          let lastOrder=domOrder.get(el),lastFlow=-1,firstPositioned=Infinity;const walker=document.createTreeWalker(el,NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT);
+          const overlaps=r=>r.width>0&&r.height>0&&r.left<clip.right&&r.right>clip.left&&r.top<clip.bottom&&r.bottom>clip.top;
+          while(walker.nextNode()){
+            const current=walker.currentNode,index=domOrder.get(current);lastOrder=index??lastOrder;if(pseudo!=='::before'||index===undefined)continue;
+            const child=current.nodeType===3?current.parentElement:current,cs=getComputedStyle(child);
+            if(cs.display==='none'||cs.visibility!=='visible'||hiddenByOpacity(child))continue;
+            let painted=false;
+            if(current.nodeType===3){if(current.data.trim()){const range=document.createRange();range.selectNode(current);painted=[...range.getClientRects()].some(overlaps);}}
+            else{painted=(visibleColor(cs.backgroundColor)||cs.backgroundImage!=='none'||['IMG','SVG','TABLE','HR'].includes(child.tagName.toUpperCase())||['Top','Right','Bottom','Left'].some(side=>parseFloat(cs[`border${side}Width`])>0&&visibleColor(cs[`border${side}Color`])))&&overlaps(child.getBoundingClientRect());}
+            if(!painted)continue;
+            let positioned=false;for(let parent=child;parent&&parent!==el;parent=parent.parentElement){const style=getComputedStyle(parent);if(style.position!=='static'||Number(style.opacity)<1||style.zIndex!=='auto'||style.transform!=='none'||style.filter!=='none'||style.isolation==='isolate'||/(?:paint|layout)/.test(style.contain)||style.willChange!=='auto'){positioned=true;break;}}
+            if(positioned)firstPositioned=Math.min(firstPositioned,index);else lastFlow=Math.max(lastFlow,index);
+          }
+          if(pseudo==='::before'&&lastFlow>=firstPositioned){at('UNSUPPORTED_OBJECT','겹친 CSS 생성 장식과 자식의 그리기 순서를 보존할 수 없습니다.');continue;}
+          orderKeys.set(pseudoId,pseudo==='::before'?Math.max(domOrder.get(el)+.25,lastFlow+.5):lastOrder+.5);
+          const pseudoStyle={fill:edge?edge.color:ps.backgroundColor,backgroundImage:'none',stroke:ellipse?borders[0].color:'transparent',strokeWidth:ellipse?borders[0].width:0,...(ellipse?{shape:'ellipse'}:{}),radius:0,opacity:1,cssZIndex:stacking.at(-1)??0};
+          if(clipped){
+            const visibleBox={x:round((clip.left-rr.x)/renderScale),y:round((clip.top-rr.y)/renderScale),w:round((clip.right-clip.left)/renderScale),h:round((clip.bottom-clip.top)/renderScale)};
+            nodes.push({id:pseudoId,kind:'image',boxCssPx:visibleBox,zOrder:order++,content:{assetId:'pending-decoration',artworkOnly:true,decorationCapture:{kind:'clipped-ellipse',pseudo,outerBox:box}},style:{opacity:1,cssZIndex:pseudoStyle.cssZIndex},sourceRef,parentId:null});objects.push({nodeId:pseudoId,kind:'image',boxCssPx:visibleBox});
+            diagnostics.push({code:'PPTX_SHAPE_IMAGE_APPROXIMATED',reasonKey:'HTML_DECORATION_IMAGE_FALLBACK',severity:'warning',slideId:id,nodeId:pseudoId,sourceRef,message:'잘린 원형 장식을 그림으로 보존해 개별 도형으로 편집할 수 없습니다.'});
+          }else{nodes.push({id:pseudoId,kind:'shape',boxCssPx:box,zOrder:order++,content:{},style:pseudoStyle,sourceRef,parentId:null});objects.push({nodeId:pseudoId,kind:'shape',boxCssPx:box});}continue;
+        }
+        let glyph='';try{glyph=JSON.parse(ps.content);}catch{}
+        if(pseudo==='::before'&&simpleListBefore(el)&&[...textOwners].some(owner=>['UL','OL'].includes(owner.tagName)&&owner.contains(el)))continue;
+        const supported=!declared&&!el.closest('table')&&typeof glyph==='string'&&/^[→←↑↓❯❮]$/u.test(glyph)&&ps.position==='absolute'&&ps.display==='block'&&ps.transform==='none'&&ps.filter==='none'&&ps.clipPath==='none'&&ps.mixBlendMode==='normal'&&ps.textShadow==='none'&&Number(ps.opacity)===1&&!visibleColor(ps.backgroundColor)&&ps.backgroundImage==='none'&&ps.borderImageSource==='none'&&!visibleOutline(ps)&&['Top','Right','Bottom','Left'].every(side=>parseFloat(ps[`padding${side}`])===0&&parseFloat(ps[`border${side}Width`])===0&&parseFloat(ps[`margin${side}`])===0);
+        if(!supported){at('UNSUPPORTED_OBJECT',`CSS ${pseudo}의 생성 콘텐츠는 명시적인 HTML 요소로 넣어 주세요.`);continue;}
+        const probe=document.createElement('span');probe.textContent=glyph;probe.style.cssText='all:initial!important;position:absolute!important;display:block!important;pointer-events:none!important';
+        for(const prop of ['top','left','width','height','font-family','font-size','font-weight','font-style','font-stretch','line-height','letter-spacing','word-spacing','white-space','text-align','color'])probe.style.setProperty(prop,ps.getPropertyValue(prop),'important');
+        el.append(probe);const rect=probe.getBoundingClientRect(),box={x:round((rect.x-rr.x)/renderScale),y:round((rect.y-rr.y)/renderScale),w:round(rect.width/renderScale),h:round(rect.height/renderScale)},baseline=directBaseline(glyph,ps,rect);probe.remove();
+        if(box.w<=0||box.h<=0){at('UNSUPPORTED_OBJECT',`CSS ${pseudo}의 표시 위치를 확인할 수 없습니다.`);continue;}
+        const pseudoId=`${nodeId}::generated-${pseudo.slice(2)}`,fontStyle={fontFamily:familyName(ps.fontFamily),fontSize:parseFloat(ps.fontSize),fontWeight:Number(ps.fontWeight)||400,fontStyle:ps.fontStyle,...(ps.fontKerning==='none'?{disableKerning:true}:{}),color:ps.color,textDecoration:ps.textDecorationLine,letterSpacing:ps.letterSpacing};
+        if(seen.has(pseudoId)){at('INPUT_INVALID','중복 객체 ID입니다.');continue;}seen.add(pseudoId);if(!await fontAvailable(fontStyle.fontFamily))at('FONT_UNAVAILABLE',`글꼴을 사용할 수 없습니다: ${fontStyle.fontFamily}`);
+        const pseudoStyle={...fontStyle,align:'left',lineHeight:ps.lineHeight,whiteSpace:ps.whiteSpace,opacity:1,padding:{top:0,right:0,bottom:0,left:0},cssZIndex:0};
+        const afterOrder=Math.max(domOrder.get(el),...[...el.querySelectorAll('*')].map(child=>domOrder.get(child)??0));orderKeys.set(pseudoId,afterOrder+.5);
+        nodes.push({id:pseudoId,kind:'text',boxCssPx:box,zOrder:order++,content:{text:glyph,runs:[{text:glyph,style:fontStyle}]},style:pseudoStyle,sourceRef,parentId:null});objects.push({nodeId:pseudoId,kind:'text',boxCssPx:box,lines:[{text:glyph,...box}],baseline,baselineMethod:'font-matched zero-size baseline probe',lineAdvance:null});
+      }
+      let kind=declared?el.dataset.kind:null;
+      const chart=el.tagName==='FIGURE'?charts.find(c=>c.id===el.dataset.chartId):null;
+      if(chart&&!declared)kind='chart';
+      let box=boxOf(el);
+      if(editable){
+        if(!['text','shape','line','image','group','table','chart'].includes(kind)||['table','chart'].includes(kind)&&profile!=='editable-slides-v2'){at('UNSUPPORTED_OBJECT','지원하지 않는 편집 객체입니다.');continue;}
+        const vectorSvg=kind==='image'&&el.tagName.toLowerCase()==='svg'&&el.hasAttribute('data-preset-vector');
+        if(!['text','table','chart'].includes(kind)&&(el.textContent.trim()||kind!=='line'&&!vectorSvg&&el.children.length))at('UNSUPPORTED_OBJECT','이 객체 안에 추가된 콘텐츠를 편집 가능한 객체로 읽을 수 없습니다.');
+        if(kind==='text'&&[...el.querySelectorAll('*')].some(c=>!['SPAN','BR','B','I','STRONG','EM','U'].includes(c.tagName)))at('UNSUPPORTED_OBJECT','글자 객체 안의 비텍스트 콘텐츠는 지원하지 않습니다.');
+        const fields={x:'left',y:'top',w:'width',h:'height'},authored={};
+        // CSSOM stringifies numeric values to fewer significant digits. Read
+        // current inline px literals, and independently compare visible bounds.
+        const literals=new Map([...el.getAttribute('style').matchAll(/(?:^|;)\s*(left|top|width|height)\s*:\s*(-?(?:\d+\.?\d*|\.\d+)px)\s*(?:!important\s*)?(?=;|$)/gi)].map(m=>[m[1].toLowerCase(),m[2]]));
+        for(const [key,prop] of Object.entries(fields)){
+          const value=literals.get(prop)??el.style.getPropertyValue(prop);
+          if(!/^-?(?:\d+\.?\d*|\.\d+)px$/.test(value)){at('INPUT_INVALID','편집 객체의 논리 좌표는 px 값이어야 합니다.');continue;}
+          authored[key]=parseFloat(value);
+          if(Math.abs(authored[key]-box[key])>.05){
+            if(kind==='table'&&key==='h'&&box.h>authored.h){
+              // HTML tables can grow beyond their declared minimum height to
+              // fit text, just like PowerPoint tables. Export the visible grid.
+              authored.h=box.h;
+              diagnostics.push({code:'TABLE_HEIGHT_EXPANDED',severity:'warning',slideId:id,nodeId,sourceRef,message:'표가 셀 내용에 맞춰 늘어나 표시된 높이로 저장됩니다. 원본과 비교해 주세요.'});
+            }else at('UNSUPPORTED_OBJECT','현재 표시 배치와 객체의 논리 좌표가 다릅니다.');
+          }
+        }
+        if(st.position!=='absolute'||el.parentElement!==root)at('UNSUPPORTED_OBJECT','편집 객체는 장표에 직접 배치되어야 합니다.');
+        box=authored;
+      }
+      if((box.w<=0||box.h<=0)&&!(editable&&kind==='line'))continue;
+      const isSvg=el.tagName.toLowerCase()==='svg';
+      const children=[...el.children].filter(c=>!['BR','STYLE'].includes(c.tagName));
+      const nativeList=!declared&&['UL','OL'].includes(el.tagName)&&children.length>0&&children.every(c=>c.tagName==='LI');
+      const nativeParagraphGroup=!declared&&el!==root&&children.length>1&&!([...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim()))&&children.every(c=>c.tagName==='P'&&!c.querySelector('p,div,ul,ol,table')&&!visibleColor(getComputedStyle(c).backgroundColor)&&['Top','Right','Bottom','Left'].every(side=>parseFloat(getComputedStyle(c)[`border${side}Width`])===0));
+      const containsBlock=children.some(c=>!['inline','inline-block','contents'].includes(getComputedStyle(c).display));
+      const paragraphLines=!declared&&el.tagName==='P'&&children.length>1&&children.every(c=>c.tagName==='SPAN'&&getComputedStyle(c).display==='block'&&getComputedStyle(c).lineHeight===st.lineHeight&&getComputedStyle(c).fontSize===st.fontSize&&!visibleColor(getComputedStyle(c).backgroundColor)&&getComputedStyle(c).position==='static'&&!c.querySelector('br'))&&![...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim());
+      let text=declared?el.textContent:el.querySelector('svg')?textRuns(el).map(run=>run.text).join(''):el.innerText;
+      const hasText=typeof text==='string'&&text.trim().length>0;
+      const inlineParent=[...textOwners].some(owner=>owner.contains(el));
+      if(!declared&&(el===root||inlineParent)&&['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0&&visibleColor(st[`border${side}Color`])))at('UNSUPPORTED_OBJECT','장표 루트 또는 글자 조각의 테두리는 별도 요소로 지정해 주세요.');
+      const direct=[];
+      if(hasText&&containsBlock&&!inlineParent&&[...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim())){
+        let visible;
+        for(let clip=el;clip;clip=clip.parentElement){
+          const cs=getComputedStyle(clip),axes=[cs.overflowX,cs.overflowY],restricted=axes.map(v=>['hidden','clip','scroll','auto'].includes(v));
+          if(restricted.some(Boolean)){
+            visible??=[el,...el.querySelectorAll('*')].filter(e=>{const s=getComputedStyle(e);return s.display!=='none'&&s.visibility==='visible'&&!hiddenByOpacity(e);});
+            const bounds=clip.getBoundingClientRect(),limits={left:bounds.left+parseFloat(cs.borderLeftWidth)*renderScale,right:bounds.right-parseFloat(cs.borderRightWidth)*renderScale,top:bounds.top+parseFloat(cs.borderTopWidth)*renderScale,bottom:bounds.bottom-parseFloat(cs.borderBottomWidth)*renderScale};
+            const outside=r=>restricted[0]&&(r.left<limits.left-.1||r.right>limits.right+.1)||restricted[1]&&(r.top<limits.top-.1||r.bottom>limits.bottom+.1);
+            if(visible.some(e=>e!==clip&&outside(e.getBoundingClientRect()))||visible.some(e=>[...e.childNodes].some(n=>{if(n.nodeType!==3||!n.data.trim())return false;const r=document.createRange();r.selectNode(n);return [...r.getClientRects()].some(outside);})))at('UNSUPPORTED_OBJECT','잘린 직접 글자 또는 하위 콘텐츠는 지원하지 않습니다.');
+          }
+          if(clip===root)break;
+        }
+        // Adapted from dom-to-pptx's measured text-node handling (MIT):
+        // keep unsupported whitespace and multiple lines as explicit failures.
+        for(const [part,child] of [...el.childNodes].entries()){
+          if(child.nodeType!==3||!child.data.trim())continue;
+          if(editable||declared||!['normal','nowrap'].includes(st.whiteSpace)||st.textTransform!=='none'||st.direction!=='ltr'||st.writingMode!=='horizontal-tb'){
+            at('UNSUPPORTED_OBJECT','블록과 섞인 직접 글자의 공백·방향·변환은 지원하지 않습니다.');continue;
+          }
+          const first=child.data.search(/\S/u),last=child.data.search(/\s*$/u),range=document.createRange();
+          range.setStart(child,first);range.setEnd(child,last);
+          const rects=[...range.getClientRects()].filter(r=>r.width>0&&r.height>0),r=range.getBoundingClientRect();
+          if(rects.length!==1||!r.width||!r.height){at('UNSUPPORTED_OBJECT','블록과 섞인 여러 줄 직접 글자는 지원하지 않습니다.');continue;}
+          const value=child.data.slice(first,last).replace(/[\t\r\n\f ]+/g,' '),fontStyle={fontFamily:familyName(st.fontFamily),fontSize:parseFloat(st.fontSize),fontWeight:Number(st.fontWeight)||400,fontStyle:st.fontStyle,...(st.fontKerning==='none'?{disableKerning:true}:{}),color:st.color,textDecoration:st.textDecorationLine,letterSpacing:st.letterSpacing};
+          if(parseFloat(st.webkitTextStrokeWidth)>0)fontStyle.outline={color:st.webkitTextStrokeColor,width:parseFloat(st.webkitTextStrokeWidth)};
+          if(!await fontAvailable(fontStyle.fontFamily))at('FONT_UNAVAILABLE',`글꼴을 사용할 수 없습니다: ${fontStyle.fontFamily}`);
+          const box={x:round((r.x-rr.x)/renderScale),y:round((r.y-rr.y)/renderScale),w:round(r.width/renderScale),h:round(r.height/renderScale)},id=`${nodeId}::direct-text-${part}`;
+          const stacking=[];for(let parent=el;parent&&parent!==root;parent=parent.parentElement){const ps=getComputedStyle(parent),container=parent.parentElement&&getComputedStyle(parent.parentElement);if(ps.zIndex!=='auto'&&(ps.position!=='static'||/^(inline-)?(grid|flex)$/.test(container?.display)))stacking.push(Number(ps.zIndex));}
+          if(stacking.length>1)at('UNSUPPORTED_OBJECT','중첩된 CSS 겹침 문맥은 지원하지 않습니다.');
+          const style={...plainStyle(st),...fontStyle,align:'left',valign:'top',padding:{top:0,right:0,bottom:0,left:0},cssZIndex:stacking.at(-1)??0};
+          const baseline=directBaseline(value,st,r);
+          direct.push({node:{id,kind:'text',boxCssPx:box,zOrder:0,content:{text:value,runs:[{text:value,style:fontStyle}]},style,sourceRef,parentId:null},object:{nodeId:id,kind:'text',boxCssPx:box,lines:[{text:value,...box}],baseline,baselineMethod:'font-matched zero-size baseline probe',lineAdvance:null},domOrder:domOrder.get(child)});
+        }
+      }
+      const addDirect=()=>{for(const item of direct){if(seen.has(item.node.id)){at('INPUT_INVALID','중복 객체 ID입니다.');continue;}seen.add(item.node.id);item.node.zOrder=order++;orderKeys.set(item.node.id,item.domOrder);nodes.push(item.node);objects.push(item.object);}};
+      if(!kind){
+        if(el.tagName==='TABLE')kind='table';
+        else if(el.tagName==='IMG'||isSvg)kind='image';
+        else if(el.tagName==='HR')kind='line';
+        else if(nativeList&&!inlineParent)kind='text';
+        else if(nativeParagraphGroup&&!inlineParent)kind='text';
+        else if(hasText&&(!containsBlock||paragraphLines)&&!inlineParent)kind='text';
+        else if(el!==root&&!inlineParent&&(visibleColor(st.backgroundColor)||['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0&&visibleColor(st[`border${side}Color`]))||st.backgroundImage!=='none'))kind='shape';
+        else {addDirect();continue;}
+      }
+      // A PPT slide clips at its own edge, but ordinary shapes do not inherit
+      // any clipping imposed by a nested HTML container.
+      let clipStart=st.position==='absolute'&&el.offsetParent?el.offsetParent:el.parentElement;
+      if(st.position==='fixed'){
+        // Fixed descendants escape ordinary overflow until an ancestor creates
+        // their containing block. Include all known containing-block triggers
+        // conservatively, including ones whose visual effect is unsupported.
+        const fixedBlock=ancestor=>{
+          const cs=getComputedStyle(ancestor),nonNone=key=>cs[key]&&cs[key]!=='none';
+          return ['transform','translate','rotate','scale','perspective','filter','backdropFilter','webkitBackdropFilter'].some(nonNone)||
+            cs.transformStyle==='preserve-3d'||/(^|\s)(layout|paint|strict|content)(\s|$)/.test(cs.contain)||
+            cs.contentVisibility==='auto'||cs.containerType&&cs.containerType!=='normal'||
+            cs.willChange.split(',').some(value=>['transform','translate','rotate','scale','perspective','filter','backdrop-filter','contain','content-visibility'].includes(value.trim()));
+        };
+        while(clipStart&&!fixedBlock(clipStart)){
+          if(clipStart===root){clipStart=null;break;}
+          clipStart=clipStart.parentElement;
+        }
+      }
+      for(let ancestor=clipStart;ancestor;ancestor=ancestor.parentElement){
+        const cs=getComputedStyle(ancestor),paintContain=/(^|\s)(paint|strict|content)(\s|$)/.test(cs.contain)||cs.contentVisibility==='auto',clips=value=>!['inline','contents'].includes(cs.display)&&(paintContain||['hidden','clip','scroll','auto'].includes(value)),clipX=clips(cs.overflowX),clipY=clips(cs.overflowY);
+        if(clipX||clipY){
+          const r=ancestor.getBoundingClientRect(),sx=ancestor.offsetWidth?r.width/ancestor.offsetWidth:1,sy=ancestor.offsetHeight?r.height/ancestor.offsetHeight:1;
+          const left=r.left+ancestor.clientLeft*sx,top=r.top+ancestor.clientTop*sy,right=left+ancestor.clientWidth*sx,bottom=top+ancestor.clientHeight*sy;
+          if(ancestor===root&&(!clipX||Math.abs(left-rr.left)<.1&&Math.abs(right-(rr.left+width*renderScale))<.1)&&(!clipY||Math.abs(top-rr.top)<.1&&Math.abs(bottom-(rr.top+height*renderScale))<.1))break;
+          const outside=rect=>clipX&&(rect.left<left-.1||rect.right>right+.1)||clipY&&(rect.top<top-.1||rect.bottom>bottom+.1);
+          let affected=outside(el.getBoundingClientRect());
+          if(kind==='text'&&!visibleColor(st.backgroundColor)&&st.backgroundImage==='none'&&!['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0)){
+            const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);let textNode;affected=false;
+            while((textNode=walker.nextNode()))if(textNode.data.trim()){const range=document.createRange();range.selectNodeContents(textNode);if([...range.getClientRects()].some(outside)){affected=true;break;}}
+          }
+          if(affected){at('UNSUPPORTED_OBJECT','상위 영역에서 잘린 객체는 아직 보존할 수 없습니다.');break;}
+        }
+        if(ancestor===root)break;
+      }
+      if(kind==='text'&&el.querySelector('svg'))at('UNSUPPORTED_OBJECT','HTML 글자와 SVG가 같은 줄에 섞인 콘텐츠는 별도 요소로 나누어 주세요.');
+      if(seen.has(nodeId)){at('INPUT_INVALID','중복 객체 ID입니다.');continue;}seen.add(nodeId);
+      const style=kind==='chart'?{fontFamily:familyName(st.fontFamily),fontSize:parseFloat(st.fontSize),fontWeight:400,fontStyle:'normal',color:'#223845',opacity:1}:plainStyle(st);
+      if(kind==='text'&&el.hasAttribute('data-pptx-shape-outline')&&st.outlineStyle!=='none'&&parseFloat(st.outlineWidth)>0){
+        const authored=parseFloat(el.style.outlineWidth),computed=parseFloat(st.outlineWidth);
+        // Chromium quantizes computed outlines to device pixels. Preserve the
+        // authored PPT fraction only when it agrees with the visible width;
+        // a stylesheet override must use the current computed appearance.
+        const expected=Number.isFinite(authored)&&authored>0?Math.max(1,Math.floor(authored*devicePixelRatio))/devicePixelRatio:NaN;
+        const width=Number.isFinite(expected)&&Math.abs(computed-expected)<.05?authored:computed;
+        if(st.outlineStyle!=='solid'||!Number.isFinite(width)||width<=0||width>1024)at('INPUT_INVALID','텍스트 도형의 외곽선이 잘못되었습니다.');
+        else Object.assign(style,{stroke:st.outlineColor,strokeWidth:width,borderStyle:'solid'});
+      }
       if(editable&&kind!=='chart'){
         style.valign=st.alignContent==='center'?'mid':st.alignContent==='end'?'bottom':'top';
-        if(kind==='shape'){style.svgGeometry=el.dataset.geometry==='centerline';style.shape=st.borderTopLeftRadius==='50%'?'ellipse':'rect';}
+        if(kind==='shape'){
+          style.svgGeometry=el.dataset.geometry==='centerline';style.shape=st.borderTopLeftRadius==='50%'?'ellipse':'rect';
+          if(!el.hasAttribute('data-pptx-narrow-outline')&&visibleOutline(st))at('UNSUPPORTED_OBJECT','도형의 표시 외곽선을 편집 가능한 테두리로 보존할 수 없습니다.');
+          if(el.hasAttribute('data-pptx-narrow-outline')){
+            const width=el.style.outlineWidth,offset=el.style.outlineOffset,actualWidth=parseFloat(st.outlineWidth),actualOffset=parseFloat(st.outlineOffset),paintedBorder=['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0&&visibleColor(st[`border${side}Color`]));
+            if(st.outlineStyle==='none'||actualWidth===0||!visibleColor(st.outlineColor)){
+              // Removing the outline is a current HTML edit. Do not restore it
+              // from the marker; an independently edited border remains visible.
+            }else{
+              const valid=!paintedBorder&&style.svgGeometry&&/^\d+(?:\.\d+)?px$/.test(width)&&/^[-+]?\d+(?:\.\d+)?px$/.test(offset)&&st.outlineStyle==='solid'&&Number.isFinite(actualWidth)&&Number.isFinite(actualOffset)&&parseFloat(width)>0&&parseFloat(width)<=1024&&Math.abs(parseFloat(offset)+parseFloat(width)/2)<=.01;
+              let expectedWidth=NaN,expectedOffset=NaN;
+              if(valid){
+                // Chromium rounds half-pixel outline values. Compare against
+                // the same browser's computed values, while preventing author
+                // CSS from overriding this hidden probe.
+                const probe=document.createElement('div');
+                for(const [name,value] of [['all','initial'],['position','absolute'],['visibility','hidden'],['outline-style','solid'],['outline-width',width],['outline-offset',offset]])probe.style.setProperty(name,value,'important');
+                el.parentElement.append(probe);
+                try{const expected=getComputedStyle(probe);expectedWidth=parseFloat(expected.outlineWidth);expectedOffset=parseFloat(expected.outlineOffset);}finally{probe.remove();}
+              }
+              if(!valid||!Number.isFinite(expectedWidth)||!Number.isFinite(expectedOffset)||Math.abs(actualWidth-expectedWidth)>.01||Math.abs(actualOffset-expectedOffset)>.01)at('UNSUPPORTED_OBJECT','도형 외곽선의 현재 위치나 스타일을 보존할 수 없습니다.');
+              else Object.assign(style,{stroke:st.outlineColor,strokeWidth:parseFloat(width),borderStyle:'solid'});
+            }
+          }
+          const saved=el.getAttribute('data-pptx-transparent-stroke-width');
+          if(saved!==null){const width=Number(saved);if(!/^\d+(?:\.\d+)?$/.test(saved)||!Number.isFinite(width)||width<=0||width>1024)at('INPUT_INVALID','투명 외곽선 두께가 잘못되었습니다.');else if(['Top','Right','Bottom','Left'].every(side=>parseFloat(st[`border${side}Width`])===0&&!visibleColor(st[`border${side}Color`])))style.strokeWidth=width;}
+        }
         if(kind==='line'){
           const line=el.querySelector('svg > line');
-          if(!line||el.querySelectorAll('svg > *').length!==1){at('UNSUPPORTED_OBJECT','편집 선은 SVG line 한 개여야 합니다.');return false;}
+          const svg=line?.parentElement,children=svg?[...svg.children]:[],defs=children.find(child=>child.localName==='defs');
+          if(!line||children.filter(child=>child.localName==='line').length!==1||children.some(child=>!['line','defs'].includes(child.localName))||children.filter(child=>child.localName==='defs').length>1){at('UNSUPPORTED_OBJECT','편집 선은 SVG line 한 개와 지원되는 화살표만 포함해야 합니다.');continue;}
           const ls=getComputedStyle(line);let width=parseFloat(ls.strokeWidth);const nativeWidth=line.getAttribute('data-pptx-native-width');
+          if(ls.strokeLinecap!=='butt')at('UNSUPPORTED_OBJECT','수정된 선 끝 모양은 보존할 수 없습니다.');
+          else if(line.hasAttribute('data-pptx-flat-cap'))style.lineCap='flat';
           if(nativeWidth!==null){const raw=Number(nativeWidth);if(!/^\d+(?:\.\d+)?$/.test(nativeWidth)||!Number.isFinite(raw)||raw<=0||raw>=1)at('INPUT_INVALID','원본 선 두께가 잘못되었습니다.');else if(Math.abs(width-1)<.001)width=raw;}
           Object.assign(style,{svgGeometry:true,stroke:ls.stroke,strokeWidth:width,endpoints:{start:{x:box.x+line.x1.baseVal.value,y:box.y+line.y1.baseVal.value},end:{x:box.x+line.x2.baseVal.value,y:box.y+line.y2.baseVal.value}}});
-          if(ls.strokeDasharray!=='none'||ls.markerStart!=='none'||ls.markerEnd!=='none')at('UNSUPPORTED_OBJECT','점선·화살표 선은 아직 지원하지 않습니다.');
+          if(ls.strokeDasharray!=='none'){
+            const values=ls.strokeDasharray.split(/[\s,]+/).filter(Boolean).map(v=>/^\d+(?:\.\d+)?px$/.test(v)?parseFloat(v):NaN);
+            const supported=values.length===2&&Number.isFinite(width)&&width>0&&Math.abs(values[0]-4*width)<.01&&Math.abs(values[1]-3*width)<.01&&ls.strokeLinecap==='butt'&&Math.abs(parseFloat(ls.strokeDashoffset)||0)<.001&&ls.vectorEffect==='none';
+            if(supported)style.dash=true;else at('UNSUPPORTED_OBJECT','이 점선 간격·끝 모양·위치는 PPT에서 보존할 수 없습니다.');
+          }
+          const markerId=value=>/^url\(["']?#([A-Za-z0-9_-]+)["']?\)$/.exec(value)?.[1];
+          const refs=[ls.markerStart,ls.markerEnd].map(value=>value==='none'?null:markerId(value));
+          const requested=ls.markerStart!=='none'||ls.markerEnd!=='none';
+          const triangleRaw=line.getAttribute('data-pptx-triangle-ends');
+          if(triangleRaw!==null){
+            let triangle=null;
+            try{
+              if(triangleRaw.length>512)throw Error();triangle=JSON.parse(triangleRaw);
+              const names=Object.keys(triangle??{});
+              if(!triangle||typeof triangle!=='object'||Array.isArray(triangle)||!names.length||names.some(name=>!['begin','end'].includes(name)))throw Error();
+              for(const name of names){const e=triangle[name],keys=Object.keys(e??{});if(!e||typeof e!=='object'||Array.isArray(e)||keys.length!==2||!keys.includes('width')||!keys.includes('length')||typeof e.width!=='string'||typeof e.length!=='string'||!Object.hasOwn(triangleTemplates,`${e.width}:${e.length}`))throw Error();}
+            }catch{triangle=null;}
+            const markers=defs?[...defs.children].filter(child=>child.localName==='marker'):[],sides=['begin','end'];
+            const sameTree=(actual,expected)=>{
+              if(!actual||!expected||actual.namespaceURI!==expected.namespaceURI||actual.localName!==expected.localName)return false;
+              const attributes=node=>[...node.attributes].filter(a=>a.name!=='data-source-path').map(a=>[a.namespaceURI??'',a.name,a.value]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+              if(JSON.stringify(attributes(actual))!==JSON.stringify(attributes(expected)))return false;
+              const children=node=>[...node.childNodes].filter(c=>c.nodeType!==3||c.data.trim());
+              const a=children(actual),e=children(expected);return a.length===e.length&&a.every((child,index)=>child.nodeType===1&&e[index].nodeType===1&&sameTree(child,e[index]));
+            };
+            const usedRefs=refs.filter(Boolean);
+            let valid=Boolean(triangle)&&markers.length===sides.filter(side=>triangle?.[side]).length&&new Set(usedRefs).size===usedRefs.length&&markers.every(marker=>usedRefs.includes(marker.id));
+            if(valid)for(const [index,side] of sides.entries()){
+              const definition=triangle[side],ref=refs[index];
+              if(!definition){if(ref!==null)valid=false;continue;}
+              if(!ref||!/^ppt-triangle-[a-zA-Z0-9_-]{1,80}$/.test(ref)||[...document.querySelectorAll('[id]')].filter(item=>item.id===ref).length!==1){valid=false;continue;}
+              const marker=markers.find(item=>item.id===ref),path=marker?.children[0],template=triangleTemplates[`${definition.width}:${definition.length}`];
+              const expectedDoc=new DOMParser().parseFromString(`<svg xmlns="http://www.w3.org/2000/svg">${template}</svg>`,'image/svg+xml'),expected=expectedDoc.documentElement.firstElementChild;
+              expected?.setAttribute('id',ref);const ps=path&&getComputedStyle(path),ms=marker&&getComputedStyle(marker);
+              const clean=style=>style&&style.filter==='none'&&style.transform==='none'&&style.clipPath==='none'&&(!style.maskImage||style.maskImage==='none')&&(!style.webkitMaskImage||style.webkitMaskImage==='none')&&style.mixBlendMode==='normal'&&style.visibility==='visible'&&style.display==='inline'&&(!style.rotate||style.rotate==='none')&&(!style.scale||style.scale==='none')&&(!style.translate||style.translate==='none')&&Number(style.opacity)===1;
+              if(!sameTree(marker,expected)||!clean(ps)||!clean(ms)||ms.overflowX!=='hidden'||ms.overflowY!=='hidden'||ps.fill!=='context-stroke'||ps.stroke!=='none'||Number(ps.fillOpacity)!==1||Number(ps.strokeOpacity)!==1||parseFloat(ps.strokeWidth)!==1||ps.fillRule!=='nonzero'||ps.strokeLinecap!=='butt'||ps.strokeLinejoin!=='miter'||ps.strokeDasharray!=='none'||ps.vectorEffect!=='none'||ps.d!==`path("${path?.getAttribute('d')}")`)valid=false;
+            }
+            if(!valid)at('PRESERVED_PREVIEW_CHANGED','삼각형 화살표 끝의 설정 또는 표시가 변경되어 보존할 수 없습니다.');
+            else{
+              style.triangleEnds=triangle;if(triangle.begin)style.beginArrowType='triangle';if(triangle.end)style.endArrowType='triangle';
+              diagnostics.push({code:'PPTX_PREVIEW_LAYOUT_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'삼각형 화살표 끝의 HTML 미리보기는 원본과 다를 수 있습니다.'});
+            }
+          }else if(requested){
+            const markers=defs?[...defs.children].filter(child=>child.localName==='marker'):[],marker=markers[0],path=marker?.children[0],id=marker?.id,ps=path&&getComputedStyle(path);
+            const attrs=(element,expected)=>element&&[...element.attributes].every(a=>a.name==='data-source-path'||Object.hasOwn(expected,a.name)&&a.value===expected[a.name])&&Object.keys(expected).every(name=>element.getAttribute(name)===expected[name]);
+            const markerAttrs={id,markerWidth:'5',markerHeight:'4',refX:'5',refY:'0',viewBox:'0 -2 5 4',orient:'auto-start-reverse',markerUnits:'strokeWidth'};
+            const pathAttrs={d:'M 0 -2 L 5 0 L 0 2',fill:'none',stroke:'context-stroke','stroke-width':'1'};
+            const unique=id&&[...document.querySelectorAll('[id]')].filter(item=>item.id===id).length===1;
+            const ms=marker&&getComputedStyle(marker);
+            const valid=markers.length===1&&marker?.localName==='marker'&&marker.children.length===1&&path?.localName==='path'&&attrs(marker,markerAttrs)&&attrs(path,pathAttrs)&&unique&&refs.every((ref,index)=>[ls.markerStart,ls.markerEnd][index]==='none'||ref===id)&&ps?.fill==='none'&&ps?.stroke==='context-stroke'&&Number(ps.opacity)===1&&Number(ps.strokeOpacity)===1&&parseFloat(ps.strokeWidth)===1&&ps.strokeLinecap==='butt'&&ps.strokeLinejoin==='miter'&&ps.strokeDasharray==='none'&&ps.vectorEffect==='none'&&ps.filter==='none'&&ps.transform==='none'&&Number(ms?.opacity)===1&&ms.filter==='none';
+            if(!valid)at('UNSUPPORTED_OBJECT','화살표 끝의 모양 또는 효과가 변경되어 편집 가능한 선으로 보존할 수 없습니다.');
+            else{if(refs[0])style.beginArrowType='arrow';if(refs[1])style.endArrowType='arrow';}
+          }
+          if(defs&&[...defs.children].some(child=>!['marker','filter'].includes(child.localName)))at('UNSUPPORTED_OBJECT','지원하지 않는 선 장식이 있습니다.');
+          const effect=lineEffects.find(item=>item.slideId===id&&item.nodeId===nodeId);
+          if((requested||ls.filter!=='none')&&(Number(ls.opacity)!==1||Number(ls.strokeOpacity)!==1||ls.strokeLinecap!=='butt'||ls.vectorEffect!=='none'||ls.transform!=='none'||ls.visibility!=='visible'||ls.display!=='inline'||ls.mixBlendMode!=='normal'||ls.clipPath!=='none'||ls.maskImage&&ls.maskImage!=='none'||ls.webkitMaskImage&&ls.webkitMaskImage!=='none'||ls.rotate&&ls.rotate!=='none'||ls.scale&&ls.scale!=='none'||ls.translate&&ls.translate!=='none'||ls.filter!=='none'&&Number(st.opacity)!==1))at('PRESERVED_PREVIEW_CHANGED','화살표 또는 선 효과의 표시 변경은 이 형식으로 보존할 수 없습니다.');
+          if(requested||ls.filter!=='none'){
+            const ss=getComputedStyle(svg),edges=['Top','Right','Bottom','Left'];
+            const changed=svg.hasAttribute('viewBox')||svg.hasAttribute('x')||svg.hasAttribute('y')||Number(ss.opacity)!==1||ss.transform!=='none'||ss.filter!=='none'||ss.clipPath!=='none'||ss.mixBlendMode!=='normal'||ss.maskImage&&ss.maskImage!=='none'||ss.webkitMaskImage&&ss.webkitMaskImage!=='none'||ss.rotate&&ss.rotate!=='none'||ss.scale&&ss.scale!=='none'||ss.translate&&ss.translate!=='none'||ss.overflowX!=='visible'||ss.overflowY!=='visible'||ss.backgroundImage!=='none'||visibleColor(ss.backgroundColor)||ss.position!=='static'||ss.display!=='block'||ss.visibility!=='visible'||ss.boxShadow!=='none'||ss.contain!=='none'||ss.zoom&&Number(ss.zoom)!==1||edges.some(side=>parseFloat(ss[`margin${side}`])!==0||parseFloat(ss[`padding${side}`])!==0||parseFloat(ss[`border${side}Width`])!==0);
+            if(changed)at('PRESERVED_PREVIEW_CHANGED','화살표 또는 선 효과를 감싼 그림의 표시가 변경되었습니다.');
+          }
+          if(ls.filter!=='none'){
+            const filterId=/^url\(["']?#([A-Za-z0-9_-]+)["']?\)$/.exec(ls.filter)?.[1],filter=defs&&[...defs.children].find(child=>child.localName==='filter'&&child.id===filterId),floods=filter?[...filter.querySelectorAll('feFlood')]:[];
+            const rgb=value=>`rgb(${parseInt(value.slice(1,3),16)}, ${parseInt(value.slice(3,5),16)}, ${parseInt(value.slice(5,7),16)})`;
+            const expected=effect&&[effect.effects.glow,effect.effects.innerShadow],sameGeometry=effect&&['x1','y1','x2','y2'].every(key=>Math.abs(line[key].baseVal.value-effect.geometry[key])<.0001)&&Math.abs(parseFloat(ls.strokeWidth)-effect.geometry.strokeWidth)<.0001;
+            const valid=effect&&filterId===effect.id&&filter&&sameGeometry&&floods.length===2&&floods.every((f,i)=>{const cs=getComputedStyle(f);return cs.floodColor===rgb(expected[i].color)&&Math.abs(Number(cs.floodOpacity)-expected[i].alpha/100000)<.00001;})&&getComputedStyle(filter).colorInterpolationFilters.toLowerCase()==='srgb';
+            if(!valid)at('PRESERVED_PREVIEW_CHANGED','선 효과의 미리보기가 변경되어 원본 효과를 복원할 수 없습니다.');
+            else{style.lineEffects=effect.effects;diagnostics.push({code:'PPTX_LINE_EFFECT_PREVIEW_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'선 효과의 HTML 미리보기는 원본과 다를 수 있습니다.'});}
+          }
         }
       }
       // A background-painted rule has rectangular filled ends. Retain that
@@ -415,10 +828,101 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
       if(kind==='line'&&visibleColor(st.backgroundColor)&&st.backgroundImage==='none'&&['Top','Right','Bottom','Left'].every(side=>parseFloat(st[`border${side}Width`])===0)){
         style.linePaint={kind:'bar',color:st.backgroundColor,thickness:Math.min(box.w,box.h),horizontal:box.w>=box.h};
       }
-      return true;
-    }
-    async function readTextObject({el,st,nodeId,sourceRef,style,nativeList,nativeParagraphGroup,children,paragraphLines,warnBulletLayout,at,box,text,relation}){
-      const kind='text';
+      let relation=relationFor(el,nodeId,kind);
+      if(editable&&kind==='text'&&el.hasAttribute('data-pptx-origin')){
+        const corners=['TopLeft','TopRight','BottomRight','BottomLeft'].map(side=>st[`border${side}Radius`]);
+        const uniform=corners.every(value=>value===corners[0]&&!value.includes('%')&&value.trim().split(/\s+/).length===1);
+        const sides=['Top','Right','Bottom','Left'].map(side=>({width:parseFloat(st[`border${side}Width`])||0,style:st[`border${side}Style`],color:st[`border${side}Color`]}));
+        const shown=sides.map(side=>side.width>0&&side.style!=='none'&&side.style!=='hidden'&&visibleColor(side.color));
+        const outline=st.outlineStyle!=='none'&&(parseFloat(st.outlineWidth)||0)>0&&visibleColor(st.outlineColor);
+        // CSS borders consume text-box space and paint inside the boundary;
+        // PPT shape strokes are centered. Do not silently move text or paint.
+        if(shown.some(Boolean))at('UNSUPPORTED_OBJECT','텍스트 도형의 CSS 테두리는 아직 원래 위치대로 보존할 수 없습니다.');
+        if(outline&&shown.some(Boolean))at('UNSUPPORTED_OBJECT','텍스트 도형의 테두리와 외곽선을 함께 보존할 수 없습니다.');
+        // Chromium rounds computed outline widths to device pixels, while
+        // the authored PPT-derived CSS retains the original fractional width.
+        const declaredOffset=parseFloat(el.style.outlineOffset),computedOffset=parseFloat(st.outlineOffset)||0;
+        const expectedOffset=Number.isFinite(declaredOffset)?declaredOffset===0?0:Math.sign(declaredOffset)*Math.max(1,Math.floor(Math.abs(declaredOffset)*devicePixelRatio))/devicePixelRatio:NaN;
+        const currentOffset=Number.isFinite(expectedOffset)&&Math.abs(expectedOffset-computedOffset)<.05?declaredOffset:computedOffset;
+        if(outline&&Math.abs(currentOffset+(style.strokeWidth||0)/2)>.05)at('UNSUPPORTED_OBJECT','텍스트 도형의 현재 외곽선 위치는 아직 보존할 수 없습니다.');
+        if(visibleColor(st.backgroundColor)&&st.backgroundClip.split(',').some(value=>{const clip=value.trim();return clip==='content-box'&&['Top','Right','Bottom','Left'].some(side=>(parseFloat(st[`padding${side}`])||0)>0)||['content-box','padding-box'].includes(clip)&&sides.some(side=>side.width>0);})){
+          at('UNSUPPORTED_OBJECT','텍스트 도형의 안쪽에만 칠하는 배경은 아직 보존할 수 없습니다.');
+        }
+        if(!uniform)at('UNSUPPORTED_OBJECT','텍스트 도형의 서로 다른 모서리는 아직 보존할 수 없습니다.');
+        if(relation&&(style.backgroundImage!=='none'||!uniform)){
+          diagnostics.push({code:'PPTX_OBJECT_SPLIT',severity:'warning',slideId:id,nodeId,sourceRef,message:'원래 하나였던 도형과 글자를 현재 배치대로 별도 객체로 저장합니다.'});
+          relation=null;
+        }
+      }
+      const stacking=[];for(let parent=el;parent&&parent!==root;parent=parent.parentElement){const ps=getComputedStyle(parent),container=parent.parentElement&&getComputedStyle(parent.parentElement);if(ps.zIndex!=='auto'&&(ps.position!=='static'||/^(inline-)?(grid|flex)$/.test(container?.display)))stacking.push(Number(ps.zIndex));if(ps.order!=='0')at('UNSUPPORTED_OBJECT','CSS order를 지정한 항목은 원본 DOM 순서로 정리해 주세요.');}
+      if(stacking.length>1)at('UNSUPPORTED_OBJECT','중첩된 CSS 겹침 문맥은 지원하지 않습니다.');
+      style.cssZIndex=stacking.at(-1)??0;
+      const borderParts=[];
+      if(!declared&&el!==root&&!['table','chart'].includes(kind)){
+        const sides=['Top','Right','Bottom','Left'].map(side=>({side,width:parseFloat(st[`border${side}Width`])||0,color:st[`border${side}Color`],style:st[`border${side}Style`]}));
+        const visible=sides.filter(side=>side.width>0&&visibleColor(side.color));
+        const uniform=sides.every(side=>side.width===sides[0].width&&side.color===sides[0].color&&side.style===sides[0].style);
+        const radii=['TopLeft','TopRight','BottomRight','BottomLeft'].map(corner=>st[`border${corner}Radius`]);
+        const rounded=radii.some(value=>parseFloat(value)>0);
+        const ellipse=kind!=='image'&&radii.every(value=>value==='50%')&&st.backgroundImage==='none';
+        if(ellipse)style.shape='ellipse';
+        if(kind!=='image'){
+          if(visibleOutline(st))at('UNSUPPORTED_OBJECT','보이는 CSS 외곽선은 아직 보존할 수 없습니다.');
+          if((visibleColor(st.backgroundColor)||st.backgroundImage!=='none')&&st.backgroundClip.split(',').some(value=>{const clip=value.trim();return clip==='content-box'&&['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`padding${side}`])>0)||['content-box','padding-box'].includes(clip)&&sides.some(side=>side.width>0);}))at('UNSUPPORTED_OBJECT','안쪽에만 칠하는 배경은 아직 보존할 수 없습니다.');
+          if(rounded&&!ellipse&&radii.some(value=>value!==radii[0]||value.includes('%')||value.trim().split(/\s+/).length>1))at('UNSUPPORTED_OBJECT','서로 다른 모서리의 둥근 효과는 아직 보존할 수 없습니다.');
+        }
+        if(visible.length&&!uniform){
+          const parallel=visible.length===1||visible.length===2&&(['Top','Bottom'].every(side=>visible.some(edge=>edge.side===side))||['Left','Right'].every(side=>visible.some(edge=>edge.side===side)));
+          const safeBackground=st.backgroundImage!=='none'||!visibleColor(st.backgroundColor)||st.backgroundClip==='border-box';
+          const supported=parallel&&visible.every(edge=>edge.style==='solid')&&Number(st.opacity)===1&&st.borderImageSource==='none'&&safeBackground&&sides.every(side=>visible.includes(side)||side.width===0)&&['TopLeft','TopRight','BottomRight','BottomLeft'].every(corner=>parseFloat(st[`border${corner}Radius`])===0);
+          const artwork=!supported&&Number(st.opacity)===1&&st.borderImageSource==='none'&&safeBackground&&sides.every(side=>side.width===0||side.style==='solid')&&['TopLeft','TopRight','BottomRight','BottomLeft'].every(corner=>parseFloat(st[`border${corner}Radius`])===0);
+          if(!safeBackground||Number(st.opacity)!==1||st.borderImageSource!=='none')at('UNSUPPORTED_OBJECT','서로 다른 테두리를 표현할 수 없습니다.');
+          else if(artwork&&(kind==='image'||st.backgroundImage!=='none')){
+            style.stroke='transparent';style.strokeWidth=0;style.borderStyle='none';
+            const borderId=`${nodeId}::border-art`;
+            if(seen.has(borderId))at('INPUT_INVALID','중복 객체 ID입니다.');
+            else{seen.add(borderId);orderKeys.set(borderId,domOrder.get(el)+.1);nodes.push({id:borderId,kind:'image',boxCssPx:{...box},zOrder:order++,content:{assetId:'pending-decoration',artworkOnly:true,decorationCapture:{kind:'border'}},style:{opacity:1,cssZIndex:style.cssZIndex},sourceRef,parentId:null});objects.push({nodeId:borderId,kind:'image',boxCssPx:{...box}});diagnostics.push({code:'PPTX_SHAPE_IMAGE_APPROXIMATED',reasonKey:'HTML_DECORATION_IMAGE_FALLBACK',severity:'warning',slideId:id,nodeId:borderId,sourceRef,message:'서로 다른 테두리를 그림으로 보존해 개별 선으로 편집할 수 없습니다.'});}
+          }
+          else if(kind==='image'&&supported){
+            style.stroke='transparent';style.strokeWidth=0;style.borderStyle='none';
+            for(const edge of visible){
+              const borderBox=edge.side==='Top'?{x:box.x,y:box.y,w:box.w,h:edge.width}:edge.side==='Right'?{x:box.x+box.w-edge.width,y:box.y,w:edge.width,h:box.h}:edge.side==='Bottom'?{x:box.x,y:box.y+box.h-edge.width,w:box.w,h:edge.width}:{x:box.x,y:box.y,w:edge.width,h:box.h};
+              const borderId=`${nodeId}::border-${edge.side.toLowerCase()}`;
+              if(seen.has(borderId))at('INPUT_INVALID','중복 객체 ID입니다.');
+              else{seen.add(borderId);orderKeys.set(borderId,domOrder.get(el)+.1);const borderStyle={fill:edge.color,backgroundImage:'none',stroke:'transparent',strokeWidth:0,radius:0,opacity:Number(st.opacity),cssZIndex:style.cssZIndex};nodes.push({id:borderId,kind:'shape',boxCssPx:borderBox,zOrder:order++,content:{},style:borderStyle,sourceRef,parentId:null});objects.push({nodeId:borderId,kind:'shape',boxCssPx:borderBox});}
+            }
+          }else if(kind==='image')at('UNSUPPORTED_OBJECT','서로 다른 테두리를 표현할 수 없습니다.');
+          else{
+            style.stroke='transparent';style.strokeWidth=0;style.borderStyle='none';
+            const names=['Top','Right','Bottom','Left'],shown=sides.map(edge=>edge.width>0&&edge.style!=='none'&&edge.style!=='hidden'&&visibleColor(edge.color)),directions=['위','오른쪽','아래','왼쪽'];
+            const supportedSides=sides.map((edge,i)=>{
+              if(!shown[i])return false;
+              let reasonKey;
+              if(st.transform!=='none'||el.getClientRects().length!==1||edge.width>(i%2===0?box.h:box.w)||edge.width>1024)reasonKey='HTML_BORDER_COMPOSITION_UNSUPPORTED';
+              else if(edge.style!=='solid')reasonKey='HTML_BORDER_STYLE_UNSUPPORTED';
+              else if(rounded)reasonKey='HTML_BORDER_CORNER_UNSUPPORTED';
+              if(reasonKey){diagnostics.push({code:'UNSUPPORTED_OBJECT',severity:'warning',reasonKey,slideId:id,nodeId,sourceRef,message:'편집 가능한 선으로 보존할 수 없는 테두리를 생략했습니다.',objectType:kind,borderSide:directions[i],objectName:nodeId,objectIndex:index+1});return false;}
+              return true;
+            });
+            const {x,y,w,h}=box;
+            for(const [i,edge] of sides.entries()){
+              if(!supportedSides[i])continue;
+              const horizontal=i%2===0,half=edge.width/2,start=sides[horizontal?3:0].width,end=sides[horizontal?1:2].width,length=round((horizontal?w:h)-start-end);
+              if(length<=0)continue;
+              const bounds=horizontal?{x:round(x+start),y:round(y+(i===0?half:h-half)),w:length,h:0}:{x:round(x+(i===3?half:w-half)),y:round(y+start),w:0,h:length};
+              borderParts.push({name:names[i].toLowerCase(),box:bounds,kind:'line',style:{svgGeometry:true,lineCap:'flat',endpoints:{start:{x:bounds.x,y:bounds.y},end:{x:round(bounds.x+bounds.w),y:round(bounds.y+bounds.h)}},stroke:edge.color,strokeWidth:edge.width}});
+            }
+            for(const [i,[horizontal,vertical,right,bottom]] of [[0,3,false,false],[0,1,true,false],[2,1,true,true],[2,3,false,true]].entries()){
+              const cw=sides[vertical].width,ch=sides[horizontal].width;if(!cw||!ch)continue;
+              const corner={x:round(x+(right?w-cw:0)),y:round(y+(bottom?h-ch:0)),w:cw,h:ch};
+              const add=(index,flipH,flipV)=>{if(supportedSides[index])borderParts.push({name:`${names[index].toLowerCase()}-corner-${i+1}`,box:corner,kind:'shape',style:{shape:'rightTriangle',flipH,flipV,fill:sides[index].color}});};
+              if(supportedSides[horizontal]&&supportedSides[vertical]&&sides[horizontal].color===sides[vertical].color)borderParts.push({name:`corner-${i+1}`,box:corner,kind:'shape',style:{fill:sides[horizontal].color}});
+              else{add(horizontal,!right,!bottom);add(vertical,right,bottom);}
+            }
+            if(kind==='text'&&!nativeList&&!nativeParagraphGroup)sides.forEach((edge,i)=>{style.padding[names[i].toLowerCase()]+=edge.width;});
+          }
+        }
+      }
       let runs,backgroundBox;
       let listParagraphs;
       if(kind==='text') {
@@ -446,7 +950,7 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
         }else runs=paragraphLines?children.flatMap((child,i)=>{const parts=textRuns(child);return i&&parts.length?[{text:'\n',style:parts[0].style},...parts]:parts;}):textRuns(el);
         for(const family of new Set([style.fontFamily,...runs.map(r=>r.style.fontFamily)]))if(!await fontAvailable(family))at('FONT_UNAVAILABLE',`글꼴을 사용할 수 없습니다: ${family}`);
         if(runs.map(r=>r.text).join('')!==text)at('UNSUPPORTED_OBJECT','화면 문구와 텍스트 조각의 공백·줄바꿈을 일치시킬 수 없습니다.');
-        if(!relation&&el!==root&&(style.backgroundImage!=='none'||visibleColor(style.fill)||style.strokeWidth>0)) {
+        if(el!==root&&!relation&&(style.backgroundImage!=='none'||visibleColor(style.fill)||style.strokeWidth>0)) {
           orderKeys.set(`${nodeId}::background`,domOrder.get(el));
           nodes.push({id:`${nodeId}::background`,kind:'shape',boxCssPx:backgroundBox??box,zOrder:order++,content:{},style:{...style},sourceRef,parentId:editable?(el.dataset.parentId??null):null});
         }
@@ -455,42 +959,64 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
       if(editable&&kind==='text'){
         const paragraphs=[...el.querySelectorAll('[data-pptx-paragraph]')];
         if(paragraphs.length>0){
-          const parts=paragraphs.map((p,index)=>{
+          const parts=await Promise.all(paragraphs.map(async(p,index)=>{
             const cs=getComputedStyle(p),items=textRuns(p);
             if(index<paragraphs.length-1&&items.at(-1)?.text.endsWith('\n')){items.at(-1).text=items.at(-1).text.slice(0,-1);if(!items.at(-1).text)items.pop();}
             if(!items.length){const s=plainStyle(cs);items.push({text:'',style:s});}
             return paragraphFromDom(p,items,{first:index===0,last:index===paragraphs.length-1});
-          });
+          }));
           if(parts.every(p=>[p.leftPx,p.rightPx].every(v=>Number.isFinite(v)&&v>=0&&v<=5000)&&Number.isFinite(p.indentPx)&&Math.abs(p.indentPx)<=5000&&Number.isFinite(p.beforePx)&&p.beforePx>=0&&p.beforePx<=20000&&Number.isFinite(p.afterPx)&&p.afterPx>=0&&p.afterPx<=20000&&/^\d+(?:\.\d+)?px$/.test(p.lineHeight)&&parseFloat(p.lineHeight)>0&&parseFloat(p.lineHeight)<=20000&&['left','center','right','justify'].includes(p.align))&&parts.map(p=>p.runs.map(r=>r.text).join('')).join('\n')===content.text){
             content.paragraphs=parts;const d=diagnostics.findIndex(d=>d.code==='PARAGRAPH_SPACING_APPROXIMATED'&&d.slideId===id&&d.nodeId===nodeId);if(d>=0)diagnostics.splice(d,1);
           }
         }
+        if(!content.paragraphs){const latinLineBreak=await latinBreakFromDom(el,content.text);if(latinLineBreak!==undefined)content.latinLineBreak=latinLineBreak;}
       }
-      return {box,content};
-    }
-    function readImageObject({el,st,at,content,nodeId,style,box,sourceRef}){
-      const kind='image';
       if(kind==='image'&&el.tagName==='IMG'){
-        if(['Top','Right','Bottom','Left'].some(side=>(parseFloat(st[`padding${side}`])||0)>0||(parseFloat(st[`border${side}Width`])||0)>0))at('UNSUPPORTED_OBJECT','그림의 여백이나 테두리는 아직 정확히 보존할 수 없습니다.');
+        const imageSides=['Top','Right','Bottom','Left'];
+        if(imageSides.some(side=>(parseFloat(st[`padding${side}`])||0)>0||(parseFloat(st[`border${side}Width`])||0)>0))at('UNSUPPORTED_OBJECT','그림의 여백이나 테두리는 아직 정확히 보존할 수 없습니다.');
         if(st.backgroundImage!=='none')at('UNSUPPORTED_OBJECT','그림 요소의 CSS 배경 이미지는 아직 보존할 수 없습니다.');
         if(visibleColor(st.backgroundColor)){
-          if(Number(st.opacity)!==1)at('UNSUPPORTED_OBJECT','배경과 그림을 함께 합성하는 투명도는 아직 보존할 수 없습니다.');
+          const rounded=['TopLeft','TopRight','BottomRight','BottomLeft'].some(corner=>parseFloat(st[`border${corner}Radius`])>0);
+          if(Number(st.opacity)!==1||rounded)at('UNSUPPORTED_OBJECT','그림 배경의 투명도 또는 둥근 모서리를 정확히 보존할 수 없습니다.');
           else{
             const backgroundId=`${nodeId}::background`;
             if(seen.has(backgroundId))at('INPUT_INVALID','중복 객체 ID입니다.');
             else{
               seen.add(backgroundId);orderKeys.set(backgroundId,domOrder.get(el));
-              nodes.push({id:backgroundId,kind:'shape',boxCssPx:box,zOrder:order++,content:{},style:{...style,backgroundImage:'none'},sourceRef,parentId:editable?(el.dataset.parentId??null):null});
-              objects.push({nodeId:backgroundId,kind:'shape',boxCssPx:box});
+              nodes.push({id:backgroundId,kind:'shape',boxCssPx:{...box},zOrder:order++,content:{},style:{...style,backgroundImage:'none'},sourceRef,parentId:editable?(el.dataset.parentId??null):null});
+              objects.push({nodeId:backgroundId,kind:'shape',boxCssPx:{...box}});
             }
           }
         }
+        // Percentage alignment is inert when the image occupies its whole
+        // content box. A fixed offset can clip it even when the ratios match.
+        const position=st.objectPosition.trim().split(/\s+/),positionSafe=position.length===2&&position.every(value=>{
+          if(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)%$/.test(value)){const percent=parseFloat(value);return st.objectFit==='fill'||percent>=0&&percent<=100;}
+          return /^[+-]?0(?:\.0+)?px$/.test(value);
+        });
+        if(!positionSafe)at('UNSUPPORTED_OBJECT','그림의 object-position 위치는 아직 정확히 보존할 수 없습니다.');
         if(st.objectFit!=='fill'&&st.objectFit!=='initial'){
-          const contentWidth=el.clientWidth-(parseFloat(st.paddingLeft)||0)-(parseFloat(st.paddingRight)||0),contentHeight=el.clientHeight-(parseFloat(st.paddingTop)||0)-(parseFloat(st.paddingBottom)||0);
+          const contentWidth=box.w-(parseFloat(st.paddingLeft)||0)-(parseFloat(st.paddingRight)||0)-(parseFloat(st.borderLeftWidth)||0)-(parseFloat(st.borderRightWidth)||0);
+          const contentHeight=box.h-(parseFloat(st.paddingTop)||0)-(parseFloat(st.paddingBottom)||0)-(parseFloat(st.borderTopWidth)||0)-(parseFloat(st.borderBottomWidth)||0);
           const naturalWidth=el.naturalWidth,naturalHeight=el.naturalHeight;
           const sameRatio=naturalWidth>0&&naturalHeight>0&&contentWidth>0&&contentHeight>0&&Math.abs(naturalWidth/naturalHeight-contentWidth/contentHeight)<.0001;
           const identity=['cover','contain'].includes(st.objectFit)&&sameRatio||['none','scale-down'].includes(st.objectFit)&&Math.abs(naturalWidth-contentWidth)<.01&&Math.abs(naturalHeight-contentHeight)<.01;
           if(!identity)at('UNSUPPORTED_OBJECT','object-fit으로 맞춘 그림은 아직 정확히 보존할 수 없습니다.');
+        }
+        if(el.hasAttribute('data-pptx-preserved')){
+          const sides=['Top','Right','Bottom','Left'],corners=['TopLeft','TopRight','BottomRight','BottomLeft'];
+          const altered=st.objectFit!=='fill'||st.objectPosition!=='50% 50%'||st.content&&st.content!=='normal'||st.boxShadow!=='none'||st.mixBlendMode!=='normal'||st.backgroundImage!=='none'||visibleColor(st.backgroundColor)||st.clip&&st.clip!=='auto'||st.maskImage&&st.maskImage!=='none'||st.webkitMaskImage&&st.webkitMaskImage!=='none'||st.backdropFilter&&st.backdropFilter!=='none'||st.webkitBackdropFilter&&st.webkitBackdropFilter!=='none'||st.webkitBoxReflect&&st.webkitBoxReflect!=='none'||st.imageRendering!=='auto'||st.rotate&&st.rotate!=='none'||st.scale&&st.scale!=='none'||st.translate&&st.translate!=='none'||st.outlineStyle!=='none'&&parseFloat(st.outlineWidth)>0||sides.some(side=>parseFloat(st[`padding${side}`])!==0||parseFloat(st[`border${side}Width`])!==0)||corners.some(corner=>parseFloat(st[`border${corner}Radius`])!==0);
+          if(altered)at('PRESERVED_PREVIEW_CHANGED','보존된 객체의 미리보기 표시가 변경되었습니다.');
+        }
+        // Provenance markers only restore warnings. The current image source
+        // still goes through the ordinary asset and SVG safety checks.
+        if(el.hasAttribute('data-pptx-gradient-image-fallback')){
+          content.gradientImageFallback=true;
+          diagnostics.push({code:'PPTX_GRADIENT_IMAGE_FALLBACK',reasonKey:'PPTX_GRADIENT_IMAGE_FALLBACK',severity:'warning',slideId:id,nodeId,sourceRef,message:'그라데이션 도형을 그림으로 보존했습니다. 도형과 색상을 개별 편집할 수 없으며, 색과 테두리는 원본과 다를 수 있습니다.'});
+        }
+        if(el.hasAttribute('data-pptx-system-color-fixed')){
+          content.systemColorFixed=true;
+          diagnostics.push({code:'PPTX_SYSTEM_COLOR_APPROXIMATED',reasonKey:'PPTX_SYSTEM_COLOR_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'저장된 시스템 색상을 그림에 고정했습니다. 컴퓨터의 화면 설정에 따라 원본 색상과 다를 수 있습니다.'});
         }
         if(el.hasAttribute('data-pptx-rounded-image')){
           if(['TopLeft','TopRight','BottomRight','BottomLeft'].every(side=>st[`border${side}Radius`]==='50%'))content.rounding=true;
@@ -507,24 +1033,16 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
           }
         }
       }
-      return content;
-    }
-    async function readChartObject({el,st,at,style,chart}){
-      const kind='chart';let content;
       if(kind==='chart'){
-        if(!chart){at('CHART_DATA_REQUIRED','차트 객체에 연결된 현재 JSON 데이터가 없습니다.');return null;}
+        if(!chart){at('CHART_DATA_REQUIRED','차트 객체에 연결된 현재 JSON 데이터가 없습니다.');continue;}
         if(Number(st.opacity)!==1||st.boxShadow!=='none'||st.textShadow!=='none'||st.direction!=='ltr'||st.writingMode!=='horizontal-tb'||['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`padding${side}`])!==0||parseFloat(st[`border${side}Width`])!==0)||el!==root&&(visibleColor(st.backgroundColor)||st.backgroundImage!=='none'))at('UNSUPPORTED_OBJECT','차트 영역의 배경·테두리·여백·투명도·효과는 별도 객체로 지정해 주세요.');
         if(!await fontAvailable(style.fontFamily))at('FONT_UNAVAILABLE',`차트 글꼴을 사용할 수 없습니다: ${style.fontFamily}`);
         content=chart.content;
       }
-      return content;
-    }
-    async function readTableObject({el,box,nodeId,style,sourceRef,at,warnBulletLayout}){
-      let kind='table',content;
       if(kind==='table'){
-        if(el.tagName!=='TABLE'){at('UNSUPPORTED_OBJECT','표 객체는 실제 HTML table이어야 합니다.');return null;}
+        if(el.tagName!=='TABLE'){at('UNSUPPORTED_OBJECT','표 객체는 실제 HTML table이어야 합니다.');continue;}
         const tableIssues=[];
-        content=await measureTable(el,box,(code,message)=>tableIssues.push({code,message}));if(!content){for(const d of tableIssues)at(d.code,d.message);return null;}
+        content=await measureTable(el,box,(code,message)=>tableIssues.push({code,message}));if(!content){for(const d of tableIssues)at(d.code,d.message);continue;}
         if(!declared&&content.cells.some(cell=>cell.paragraphs?.some(p=>p.bullet)))warnBulletLayout();
         const allowed=new Set(['셀 안 블록은 여백이나 별도 배치가 없는 한 줄 문구만 지원합니다.','셀 안의 별도 배경·여백·블록 배치는 아직 지원하지 않습니다.','현재 셀 문구와 텍스트 조각의 공백·줄바꿈을 일치시킬 수 없습니다.','표의 장식 화살표는 배경 그림에 보존합니다.']);
         if(allowTableOverlay&&tableIssues.length&&tableIssues.every(d=>d.code==='UNSUPPORTED_OBJECT'&&allowed.has(d.message))&&!declared){
@@ -596,311 +1114,22 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
             diagnostics.push({code:'TABLE_LAYOUT_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'복잡한 표의 배경은 그림으로, 문구는 별도 편집 가능한 글자 상자로 변환합니다. 표 전체 이동 시 글자도 함께 옮겨 주세요.'});
             orderKeys.set(nodeId,domOrder.get(el));nodes.push({id:nodeId,kind,boxCssPx:box,zOrder:order++,content,style,sourceRef,parentId:null});objects.push({nodeId,kind,boxCssPx:box});
             for(const piece of pieces){seen.add(piece.node.id);piece.node.zOrder=order++;orderKeys.set(piece.node.id,domOrder.get(el));nodes.push(piece.node);objects.push(piece.object);}
-            return null;
+            continue;
           }
         }
         for(const d of tableIssues)at(d.code,d.message);
       }
-      return content;
-    }
-    for(const [index,el] of elements.entries()) {
-      if(['STYLE','SCRIPT','LINK','META','BR'].includes(el.tagName)||el.parentElement?.closest('svg')||el.closest('svg')&&el.tagName.toLowerCase()!=='svg')continue;
-      if(el.closest('table')&&el.closest('table')!==el)continue;
-      if(el.closest('figure[data-chart-id]')&&el.closest('figure[data-chart-id]')!==el)continue;
-      const st=getComputedStyle(el);if(st.display==='none'||st.visibility==='hidden'||hiddenByOpacity(el))continue;
-      const sourceId=declared?el.dataset.sourceId:null;
-      const nodeId=sourceId||el.id||`node-${index+1}`,sourceRef={slideId:id,...(sourceId?{elementId:sourceId}:{path:el.dataset.sourcePath??`node[${index}]`})};
-      const at=(code,msg)=>issue(code,msg,id,nodeId,sourceRef);
-      const warnBulletLayout=()=>diagnostics.push({code:'PARAGRAPH_SPACING_APPROXIMATED',reasonKey:'HTML_PPTX_BULLET_LAYOUT_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'브라우저와 PowerPoint의 글머리 모양·크기·위치가 다를 수 있습니다. PPT에서 확인해 주세요.'});
-      if(el.hasAttribute('data-placeholder-marker'))diagnostics.push({code:'SOURCE_PLACEHOLDER_PRESENT',severity:'warning',slideId:id,nodeId,sourceRef,message:'이 HTML에는 원본에서 변환하지 못한 객체의 표시가 있습니다. 다시 만든 PPT에는 상세 설명이 포함되지 않으므로 원본과 비교해 보완해 주세요.'});
-      if(el.hasAttribute('data-duotone-baked'))diagnostics.push({code:'PPTX_IMAGE_DUOTONE_BAKED',severity:'warning',slideId:id,nodeId,sourceRef,message:'듀오톤 색상 효과를 그림에 적용했습니다. 효과를 별도 설정으로 편집할 수 없습니다.'});
-      if(el.hasAttribute('data-snip-background'))diagnostics.push({code:'PPTX_SHAPE_IMAGE_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'잘린 모서리 배경은 그림이며 글자는 별도로 편집할 수 있습니다.'});
-      if(el.hasAttribute('data-pptx-outer-shadow')&&st.boxShadow!=='none')diagnostics.push({code:'PPTX_SHADOW_OMITTED',reasonKey:'HTML_PPTX_SHADOW_OMITTED',severity:'warning',slideId:id,nodeId,sourceRef,message:'HTML의 바깥 그림자는 PPT로 다시 저장할 때 빠집니다.'});
-      if(el.hasAttribute('data-preset-vector'))diagnostics.push({code:'PPTX_SHAPE_IMAGE_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'HTML에서는 SVG 도형을 편집할 수 있지만, 다시 만든 PPT에서는 그림으로 저장되어 개별 편집할 수 없습니다.'});
-      if(el.dataset.kind==='text'&&el.querySelector('[data-pptx-paragraph]'))diagnostics.push({code:'PARAGRAPH_SPACING_APPROXIMATED',reasonKey:'HTML_PPTX_PARAGRAPH_LAYOUT_APPROXIMATED',severity:'warning',slideId:id,nodeId,sourceRef,message:'HTML의 문단별 간격과 정렬은 PPT로 다시 저장할 때 일부 달라질 수 있습니다.'});
-      if(['CANVAS','IFRAME','VIDEO','AUDIO','OBJECT','EMBED'].includes(el.tagName)){at('UNSUPPORTED_OBJECT',`${el.tagName} 객체는 지원하지 않습니다.`);continue;}
-      if(profile!=='project-data-v1'&&((el!==root&&st.transform!=='none')||st.filter!=='none'||st.perspective!=='none'||st.clipPath!=='none'||st.animationName!=='none'))at('UNSUPPORTED_OBJECT','객체의 CSS 변환·필터·클리핑·애니메이션을 지원하지 않습니다.');
-      // An ordinary CSS shadow, mask or blend is not represented by the
-      // editable objects below. Do not return a successful but different PPT.
-      if(st.boxShadow!=='none'&&!el.hasAttribute('data-pptx-outer-shadow'))at('UNSUPPORTED_OBJECT','CSS 상자 그림자는 아직 보존할 수 없습니다.');
-      if(st.outlineStyle!=='none'&&parseFloat(st.outlineWidth)>0&&visibleColor(st.outlineColor)&&!(editable&&el.dataset.kind==='text'&&el.hasAttribute('data-pptx-shape-outline')))at('UNSUPPORTED_OBJECT','CSS 외곽선은 아직 보존할 수 없습니다.');
-      // The SVG reader has one specifically validated raster fallback for a
-      // rotated image blended with lighten. Leave that exact case to it; it
-      // independently checks the background and overlapping content.
-      const svgChild=el.children.length===1&&el.firstElementChild?.localName==='svg'?el.firstElementChild:null;
-      const svgImage=svgChild?.children.length===1&&svgChild.firstElementChild?.localName==='image'?svgChild.firstElementChild:null;
-      const imageMatrix=svgImage?.getCTM();
-      const svgBlend=st.mixBlendMode==='lighten'&&svgImage&&imageMatrix&&(Math.abs(imageMatrix.b)>1e-6||Math.abs(imageMatrix.c)>1e-6)&&!visibleColor(st.backgroundColor)&&st.backgroundImage==='none'&&!['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0)&&![...el.childNodes].some(node=>node.nodeType===Node.TEXT_NODE&&node.data.trim());
-      if(st.mixBlendMode!=='normal'&&!svgBlend||st.maskImage!=='none'||st.backdropFilter!=='none'||st.backgroundBlendMode.split(',').some(value=>value.trim()!=='normal'))at('UNSUPPORTED_OBJECT','CSS 마스크 또는 합성 효과는 아직 보존할 수 없습니다.');
-      // CSS opacity applies to the composed element. Applying it separately
-      // to a PPT fill and direct text changes pixels where they overlap.
-      const paintedDirectText=[...el.childNodes].some(child=>child.nodeType===Node.TEXT_NODE&&child.data.trim())&&
-        (visibleColor(st.backgroundColor)||st.backgroundImage!=='none'||st.outlineStyle!=='none'&&parseFloat(st.outlineWidth)>0&&visibleColor(st.outlineColor)||
-         ['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0&&st[`border${side}Style`]!=='none'&&visibleColor(st[`border${side}Color`])));
-      if(Number(st.opacity)<1&&(el.children.length||paintedDirectText))at('UNSUPPORTED_OBJECT','글자와 배경을 함께 합성하는 투명도는 지원하지 않습니다.');
-      if(st.backgroundClip==='text')at('UNSUPPORTED_OBJECT','글자 윤곽으로 자르는 배경은 지원하지 않습니다.');
-      for(const pseudo of ['::before','::after']){
-        const ps=getComputedStyle(el,pseudo);if(['none','normal','""'].includes(ps.content))continue;
-        let glyph='';try{glyph=JSON.parse(ps.content);}catch{}
-        if(pseudo==='::before'&&simpleListBefore(el)&&[...textOwners].some(owner=>['UL','OL'].includes(owner.tagName)&&owner.contains(el)))continue;
-        const supported=!declared&&!el.closest('table')&&typeof glyph==='string'&&/^[→←↑↓❯❮]$/u.test(glyph)&&ps.position==='absolute'&&ps.display==='block'&&ps.transform==='none'&&ps.filter==='none'&&ps.clipPath==='none'&&ps.mixBlendMode==='normal'&&ps.textShadow==='none'&&Number(ps.opacity)===1&&!visibleColor(ps.backgroundColor)&&ps.backgroundImage==='none'&&['Top','Right','Bottom','Left'].every(side=>parseFloat(ps[`padding${side}`])===0&&parseFloat(ps[`border${side}Width`])===0&&parseFloat(ps[`margin${side}`])===0);
-        if(!supported){at('UNSUPPORTED_OBJECT',`CSS ${pseudo}의 생성 콘텐츠는 명시적인 HTML 요소로 넣어 주세요.`);continue;}
-        const probe=document.createElement('span');probe.textContent=glyph;probe.style.cssText='all:initial!important;position:absolute!important;display:block!important;pointer-events:none!important';
-        for(const prop of ['top','left','width','height','font-family','font-size','font-weight','font-style','font-stretch','line-height','letter-spacing','word-spacing','white-space','text-align','color'])probe.style.setProperty(prop,ps.getPropertyValue(prop),'important');
-        el.append(probe);const rect=probe.getBoundingClientRect(),box={x:round((rect.x-rr.x)/renderScale),y:round((rect.y-rr.y)/renderScale),w:round(rect.width/renderScale),h:round(rect.height/renderScale)},baseline=directBaseline(glyph,ps,rect);probe.remove();
-        if(box.w<=0||box.h<=0){at('UNSUPPORTED_OBJECT',`CSS ${pseudo}의 표시 위치를 확인할 수 없습니다.`);continue;}
-        const pseudoId=`${nodeId}::generated-${pseudo.slice(2)}`,fontStyle={fontFamily:familyName(ps.fontFamily),fontSize:parseFloat(ps.fontSize),fontWeight:Number(ps.fontWeight)||400,fontStyle:ps.fontStyle,...(ps.fontKerning==='none'?{disableKerning:true}:{}),color:ps.color,textDecoration:ps.textDecorationLine,letterSpacing:ps.letterSpacing};
-        if(seen.has(pseudoId)){at('INPUT_INVALID','중복 객체 ID입니다.');continue;}seen.add(pseudoId);if(!await fontAvailable(fontStyle.fontFamily))at('FONT_UNAVAILABLE',`글꼴을 사용할 수 없습니다: ${fontStyle.fontFamily}`);
-        const pseudoStyle={...fontStyle,align:'left',lineHeight:ps.lineHeight,whiteSpace:ps.whiteSpace,opacity:1,padding:{top:0,right:0,bottom:0,left:0},cssZIndex:0};
-        const afterOrder=Math.max(domOrder.get(el),...[...el.querySelectorAll('*')].map(child=>domOrder.get(child)??0));orderKeys.set(pseudoId,afterOrder+.5);
-        nodes.push({id:pseudoId,kind:'text',boxCssPx:box,zOrder:order++,content:{text:glyph,runs:[{text:glyph,style:fontStyle}]},style:pseudoStyle,sourceRef,parentId:null});objects.push({nodeId:pseudoId,kind:'text',boxCssPx:box,lines:[{text:glyph,...box}],baseline,baselineMethod:'font-matched zero-size baseline probe',lineAdvance:null});
-      }
-      let kind=declared?el.dataset.kind:null;
-      const chart=el.tagName==='FIGURE'?charts.find(c=>c.id===el.dataset.chartId):null;
-      if(chart&&!declared)kind='chart';
-      let box=boxOf(el);
-      if(editable){
-        if(!['text','shape','line','image','group','table','chart'].includes(kind)||['table','chart'].includes(kind)&&profile!=='editable-slides-v2'){at('UNSUPPORTED_OBJECT','지원하지 않는 편집 객체입니다.');continue;}
-        const vectorSvg=kind==='image'&&el.tagName.toLowerCase()==='svg'&&el.hasAttribute('data-preset-vector');
-        if(!['text','table','chart'].includes(kind)&&(el.textContent.trim()||kind!=='line'&&!vectorSvg&&el.children.length))at('UNSUPPORTED_OBJECT','이 객체 안에 추가된 콘텐츠를 편집 가능한 객체로 읽을 수 없습니다.');
-        if(kind==='text'&&[...el.querySelectorAll('*')].some(c=>!['SPAN','BR','B','I','STRONG','EM','U'].includes(c.tagName)))at('UNSUPPORTED_OBJECT','글자 객체 안의 비텍스트 콘텐츠는 지원하지 않습니다.');
-        const fields={x:'left',y:'top',w:'width',h:'height'},authored={};
-        // CSSOM stringifies numeric values to fewer significant digits. Read
-        // current inline px literals, and independently compare visible bounds.
-        const literals=new Map([...el.getAttribute('style').matchAll(/(?:^|;)\s*(left|top|width|height)\s*:\s*(-?(?:\d+\.?\d*|\.\d+)px)\s*(?:!important\s*)?(?=;|$)/gi)].map(m=>[m[1].toLowerCase(),m[2]]));
-        for(const [key,prop] of Object.entries(fields)){
-          const value=literals.get(prop)??el.style.getPropertyValue(prop);
-          if(!/^-?(?:\d+\.?\d*|\.\d+)px$/.test(value)){at('INPUT_INVALID','편집 객체의 논리 좌표는 px 값이어야 합니다.');continue;}
-          authored[key]=parseFloat(value);
-          if(Math.abs(authored[key]-box[key])>.05){
-            if(kind==='table'&&key==='h'&&box.h>authored.h){
-              // HTML tables can grow beyond their declared minimum height to
-              // fit text, just like PowerPoint tables. Export the visible grid.
-              authored.h=box.h;
-              diagnostics.push({code:'TABLE_HEIGHT_EXPANDED',severity:'warning',slideId:id,nodeId,sourceRef,message:'표가 셀 내용에 맞춰 늘어나 표시된 높이로 저장됩니다. 원본과 비교해 주세요.'});
-            }else at('UNSUPPORTED_OBJECT','현재 표시 배치와 객체의 논리 좌표가 다릅니다.');
-          }
-        }
-        if(st.position!=='absolute'||el.parentElement!==root)at('UNSUPPORTED_OBJECT','편집 객체는 장표에 직접 배치되어야 합니다.');
-        box=authored;
-      }
-      if((box.w<=0||box.h<=0)&&!(editable&&kind==='line'))continue;
-      const isSvg=el.tagName.toLowerCase()==='svg';
-      const children=[...el.children].filter(c=>!['BR','STYLE'].includes(c.tagName));
-      const nativeList=!declared&&['UL','OL'].includes(el.tagName)&&children.length>0&&children.every(c=>c.tagName==='LI');
-      const nativeParagraphGroup=!declared&&el!==root&&children.length>1&&!([...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim()))&&children.every(c=>c.tagName==='P'&&!c.querySelector('p,div,ul,ol,table')&&!visibleColor(getComputedStyle(c).backgroundColor)&&['Top','Right','Bottom','Left'].every(side=>parseFloat(getComputedStyle(c)[`border${side}Width`])===0));
-      const containsBlock=children.some(c=>!['inline','inline-block','contents'].includes(getComputedStyle(c).display));
-      const paragraphLines=!declared&&el.tagName==='P'&&children.length>1&&children.every(c=>c.tagName==='SPAN'&&getComputedStyle(c).display==='block'&&getComputedStyle(c).lineHeight===st.lineHeight&&getComputedStyle(c).fontSize===st.fontSize&&!visibleColor(getComputedStyle(c).backgroundColor)&&getComputedStyle(c).position==='static'&&!c.querySelector('br'))&&![...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim());
-      let text=declared?el.textContent:el.querySelector('svg')?textRuns(el).map(run=>run.text).join(''):el.innerText;
-      const hasText=typeof text==='string'&&text.trim().length>0;
-      const inlineParent=[...textOwners].some(owner=>owner.contains(el));
-      const direct=[];
-      if(hasText&&containsBlock&&!inlineParent&&[...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim())){
-        let visible;
-        for(let clip=el;clip;clip=clip.parentElement){
-          const cs=getComputedStyle(clip),axes=[cs.overflowX,cs.overflowY],restricted=axes.map(v=>['hidden','clip','scroll','auto'].includes(v));
-          if(restricted.some(Boolean)){
-            visible??=[el,...el.querySelectorAll('*')].filter(e=>{const s=getComputedStyle(e);return s.display!=='none'&&s.visibility==='visible'&&!hiddenByOpacity(e);});
-            const bounds=clip.getBoundingClientRect(),limits={left:bounds.left+parseFloat(cs.borderLeftWidth)*renderScale,right:bounds.right-parseFloat(cs.borderRightWidth)*renderScale,top:bounds.top+parseFloat(cs.borderTopWidth)*renderScale,bottom:bounds.bottom-parseFloat(cs.borderBottomWidth)*renderScale};
-            const outside=r=>restricted[0]&&(r.left<limits.left-.1||r.right>limits.right+.1)||restricted[1]&&(r.top<limits.top-.1||r.bottom>limits.bottom+.1);
-            if(visible.some(e=>e!==clip&&outside(e.getBoundingClientRect()))||visible.some(e=>[...e.childNodes].some(n=>{if(n.nodeType!==3||!n.data.trim())return false;const r=document.createRange();r.selectNode(n);return [...r.getClientRects()].some(outside);})))at('UNSUPPORTED_OBJECT','잘린 직접 글자 또는 하위 콘텐츠는 지원하지 않습니다.');
-          }
-          if(clip===root)break;
-        }
-        // Adapted from dom-to-pptx's measured text-node handling (MIT):
-        // keep unsupported whitespace and multiple lines as explicit failures.
-        for(const [part,child] of [...el.childNodes].entries()){
-          if(child.nodeType!==3||!child.data.trim())continue;
-          if(editable||declared||!['normal','nowrap'].includes(st.whiteSpace)||st.textTransform!=='none'||st.direction!=='ltr'||st.writingMode!=='horizontal-tb'){
-            at('UNSUPPORTED_OBJECT','블록과 섞인 직접 글자의 공백·방향·변환은 지원하지 않습니다.');continue;
-          }
-          const first=child.data.search(/\S/u),last=child.data.search(/\s*$/u),range=document.createRange();
-          range.setStart(child,first);range.setEnd(child,last);
-          const rects=[...range.getClientRects()].filter(r=>r.width>0&&r.height>0),r=range.getBoundingClientRect();
-          if(rects.length!==1||!r.width||!r.height){at('UNSUPPORTED_OBJECT','블록과 섞인 여러 줄 직접 글자는 지원하지 않습니다.');continue;}
-          const value=child.data.slice(first,last).replace(/[\t\r\n\f ]+/g,' '),fontStyle={fontFamily:familyName(st.fontFamily),fontSize:parseFloat(st.fontSize),fontWeight:Number(st.fontWeight)||400,fontStyle:st.fontStyle,...(st.fontKerning==='none'?{disableKerning:true}:{}),color:st.color,textDecoration:st.textDecorationLine,letterSpacing:st.letterSpacing};
-          if(parseFloat(st.webkitTextStrokeWidth)>0)fontStyle.outline={color:st.webkitTextStrokeColor,width:parseFloat(st.webkitTextStrokeWidth)};
-          if(!await fontAvailable(fontStyle.fontFamily))at('FONT_UNAVAILABLE',`글꼴을 사용할 수 없습니다: ${fontStyle.fontFamily}`);
-          const box={x:round((r.x-rr.x)/renderScale),y:round((r.y-rr.y)/renderScale),w:round(r.width/renderScale),h:round(r.height/renderScale)},id=`${nodeId}::direct-text-${part}`;
-          const stacking=[];for(let parent=el;parent&&parent!==root;parent=parent.parentElement){const ps=getComputedStyle(parent),container=parent.parentElement&&getComputedStyle(parent.parentElement);if(ps.zIndex!=='auto'&&(ps.position!=='static'||/^(inline-)?(grid|flex)$/.test(container?.display)))stacking.push(Number(ps.zIndex));}
-          if(stacking.length>1)at('UNSUPPORTED_OBJECT','중첩된 CSS 겹침 문맥은 지원하지 않습니다.');
-          const style={...plainStyle(st),...fontStyle,align:'left',valign:'top',padding:{top:0,right:0,bottom:0,left:0},cssZIndex:stacking.at(-1)??0};
-          const baseline=directBaseline(value,st,r);
-          direct.push({node:{id,kind:'text',boxCssPx:box,zOrder:0,content:{text:value,runs:[{text:value,style:fontStyle}]},style,sourceRef,parentId:null},object:{nodeId:id,kind:'text',boxCssPx:box,lines:[{text:value,...box}],baseline,baselineMethod:'font-matched zero-size baseline probe',lineAdvance:null},domOrder:domOrder.get(child)});
-        }
-      }
-      const addDirect=()=>{for(const item of direct){if(seen.has(item.node.id)){at('INPUT_INVALID','중복 객체 ID입니다.');continue;}seen.add(item.node.id);item.node.zOrder=order++;orderKeys.set(item.node.id,item.domOrder);nodes.push(item.node);objects.push(item.object);}};
-      if(!kind){
-        if(el.tagName==='TABLE')kind='table';
-        else if(el.tagName==='IMG'||isSvg)kind='image';
-        else if(el.tagName==='HR')kind='line';
-        else if(nativeList&&!inlineParent)kind='text';
-        else if(nativeParagraphGroup&&!inlineParent)kind='text';
-        else if(hasText&&(!containsBlock||paragraphLines)&&!inlineParent)kind='text';
-        else if(el!==root&&!inlineParent&&(visibleColor(st.backgroundColor)||['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0&&st[`border${side}Style`]!=='none'&&visibleColor(st[`border${side}Color`]))||st.backgroundImage!=='none'))kind='shape';
-        else {addDirect();continue;}
-      }
-      const borderNames=['Top','Right','Bottom','Left'];
-      const borderParts=[];
-      let separateBorder=false,borderInsets=null,ellipse=false;
-      if(!declared&&el.tagName!=='HR'&&['shape','text','image'].includes(kind)){
-        const sides=borderNames.map(side=>({width:parseFloat(st[`border${side}Width`])||0,style:st[`border${side}Style`],color:st[`border${side}Color`]}));
-        const shown=sides.map(side=>side.width>0&&side.style!=='none'&&side.style!=='hidden'&&visibleColor(side.color));
-        const hasBackground=visibleColor(st.backgroundColor)||st.backgroundImage!=='none';
-        if(hasBackground&&st.backgroundClip.split(',').some(value=>{
-          const clip=value.trim();
-          return clip==='content-box'&&['Top','Right','Bottom','Left'].some(side=>(parseFloat(st[`padding${side}`])||0)>0)||['content-box','padding-box'].includes(clip)&&sides.some(side=>side.width>0);
-        }))at('UNSUPPORTED_OBJECT','안쪽에만 칠하는 배경은 아직 보존할 수 없습니다.');
-        const radii=['TopLeft','TopRight','BottomRight','BottomLeft'].map(side=>st[`border${side}Radius`]);
-        const rounded=radii.some(value=>parseFloat(value)>0);
-        ellipse=kind!=='image'&&radii.every(value=>value==='50%')&&st.backgroundImage==='none';
-        if(shown.some(Boolean)&&(!shown.every(Boolean)||sides.some(side=>side.width!==sides[0].width||side.style!==sides[0].style||side.color!==sides[0].color))){
-          separateBorder=true;
-          const directions=['위','오른쪽','아래','왼쪽'];
-          const report=(i,reasonKey)=>{
-            diagnostics.push({code:'UNSUPPORTED_OBJECT',severity:'warning',reasonKey,slideId:id,nodeId,sourceRef,
-              message:'편집 가능한 선으로 보존할 수 없는 테두리를 생략했습니다.',
-              objectType:kind,borderSide:directions[i],objectName:nodeId,objectIndex:index+1});
-          };
-          const supported=sides.map((side,i)=>{
-            if(!shown[i])return false;
-            const horizontal=i%2===0;
-            if(kind==='image'||el===root||Number(st.opacity)!==1||st.transform!=='none'||el.getClientRects().length!==1||
-               side.width>(horizontal?box.h:box.w)||side.width>1024){
-              report(i,'HTML_BORDER_COMPOSITION_UNSUPPORTED');return false;
-            }
-            if(side.style!=='solid'||st.borderImageSource!=='none'){
-              report(i,'HTML_BORDER_STYLE_UNSUPPORTED');return false;
-            }
-            if(rounded){
-              report(i,'HTML_BORDER_CORNER_UNSUPPORTED');return false;
-            }
-            return true;
-          });
-          const {x,y,w,h}=box;
-          for(const [i,side] of sides.entries()){
-            if(!supported[i])continue;
-            const horizontal=i%2===0,half=side.width/2;
-            const start=sides[horizontal?3:0].width,end=sides[horizontal?1:2].width;
-            const length=round((horizontal?w:h)-start-end);
-            if(length<=0)continue;
-            const edge=horizontal?{x:round(x+start),y:round(y+(i===0?half:h-half)),w:length,h:0}
-              :{x:round(x+(i===3?half:w-half)),y:round(y+start),w:0,h:length};
-            borderParts.push({name:borderNames[i].toLowerCase(),box:edge,kind:'line',style:{svgGeometry:true,
-              endpoints:{start:{x:edge.x,y:edge.y},end:{x:round(edge.x+edge.w),y:round(edge.y+edge.h)}},
-              stroke:side.color,strokeWidth:side.width}});
-          }
-          // The straight line ends at the next border. Two triangles fill
-          // each square join along the same diagonal as the CSS border.
-          const corners=[[0,3,false,false],[0,1,true,false],[2,1,true,true],[2,3,false,true]];
-          for(const [i,[horizontal,vertical,right,bottom]] of corners.entries()){
-            const cw=sides[vertical].width,ch=sides[horizontal].width;
-            if(!cw||!ch)continue;
-            const corner={x:round(x+(right?w-cw:0)),y:round(y+(bottom?h-ch:0)),w:cw,h:ch};
-            const addCorner=(index,flipH,flipV)=>{
-              if(supported[index])borderParts.push({name:`${borderNames[index].toLowerCase()}-corner-${i+1}`,
-                box:corner,kind:'shape',style:{shape:'rightTriangle',flipH,flipV,fill:sides[index].color}});
-            };
-            if(supported[horizontal]&&supported[vertical]&&sides[horizontal].color===sides[vertical].color){
-              borderParts.push({name:`corner-${i+1}`,box:corner,kind:'shape',style:{fill:sides[horizontal].color}});
-            }else{
-              addCorner(horizontal,!right,!bottom);
-              addCorner(vertical,right,bottom);
-            }
-          }
-          if(kind==='text'&&!nativeList&&!nativeParagraphGroup)borderInsets=sides;
-        }
-        if(rounded&&!ellipse&&(kind==='image'||radii.some(value=>value!==radii[0]||value.includes('%')||value.trim().split(/\s+/).length>1)))at('UNSUPPORTED_OBJECT','그림이나 서로 다른 모서리의 둥근 효과는 아직 보존할 수 없습니다.');
-      }
-      // PowerPoint does not inherit HTML ancestor overflow. Detect actual
-      // clipping of emitted objects, not merely the presence of overflow.
-      for(let ancestor=el.parentElement;ancestor;ancestor=ancestor.parentElement){
-        const cs=getComputedStyle(ancestor),clips=value=>!['inline','contents'].includes(cs.display)&&['hidden','clip','scroll','auto'].includes(value),clipX=clips(cs.overflowX),clipY=clips(cs.overflowY);
-        if(clipX||clipY){
-          const r=ancestor.getBoundingClientRect(),sx=ancestor.offsetWidth?r.width/ancestor.offsetWidth:1,sy=ancestor.offsetHeight?r.height/ancestor.offsetHeight:1;
-          const left=r.left+ancestor.clientLeft*sx,top=r.top+ancestor.clientTop*sy,right=left+ancestor.clientWidth*sx,bottom=top+ancestor.clientHeight*sy;
-          // An object extending beyond the slide itself is clipped by
-          // PowerPoint at the same edge. Other ancestor clips are not.
-          if(ancestor===root&&(!clipX||Math.abs(left-rr.left)<.1&&Math.abs(right-(rr.left+width*renderScale))<.1)&&(!clipY||Math.abs(top-rr.top)<.1&&Math.abs(bottom-(rr.top+height*renderScale))<.1))break;
-          const outside=rect=>clipX&&(rect.left<left-.1||rect.right>right+.1)||clipY&&(rect.top<top-.1||rect.bottom>bottom+.1);
-          const rect=el.getBoundingClientRect();
-          let affected=outside(rect);
-          if(kind==='text'&&!visibleColor(st.backgroundColor)&&st.backgroundImage==='none'&&!['Top','Right','Bottom','Left'].some(side=>parseFloat(st[`border${side}Width`])>0)){
-            const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);let textNode;affected=false;
-            while((textNode=walker.nextNode()))if(textNode.data.trim()){const range=document.createRange();range.selectNodeContents(textNode);if([...range.getClientRects()].some(outside)){affected=true;break;}}
-          }
-          if(affected){at('UNSUPPORTED_OBJECT','상위 영역에서 잘린 객체는 아직 보존할 수 없습니다.');break;}
-        }
-        if(ancestor===root)break;
-      }
-      if(kind==='text'&&el.querySelector('svg'))at('UNSUPPORTED_OBJECT','HTML 글자와 SVG가 같은 줄에 섞인 콘텐츠는 별도 요소로 나누어 주세요.');
-      if(seen.has(nodeId)){at('INPUT_INVALID','중복 객체 ID입니다.');continue;}seen.add(nodeId);
-      const style=kind==='chart'?{fontFamily:familyName(st.fontFamily),fontSize:parseFloat(st.fontSize),fontWeight:400,fontStyle:'normal',color:'#223845',opacity:1}:plainStyle(st);
-      if(ellipse)style.shape='ellipse';
-      if(separateBorder)Object.assign(style,{stroke:'transparent',strokeWidth:0,borderStyle:'none'});
-      if(borderInsets)borderInsets.forEach((side,i)=>{style.padding[borderNames[i].toLowerCase()]+=side.width;});
-      if(kind==='text'&&el.hasAttribute('data-pptx-shape-outline')&&st.outlineStyle!=='none'&&parseFloat(st.outlineWidth)>0){
-        const authored=parseFloat(el.style.outlineWidth),computed=parseFloat(st.outlineWidth);
-        // Chromium quantizes computed outlines to device pixels. Preserve the
-        // authored PPT fraction only when it agrees with the visible width;
-        // a stylesheet override must use the current computed appearance.
-        const expected=Number.isFinite(authored)&&authored>0?Math.max(1,Math.floor(authored*devicePixelRatio))/devicePixelRatio:NaN;
-        const width=Number.isFinite(expected)&&Math.abs(computed-expected)<.05?authored:computed;
-        if(st.outlineStyle!=='solid'||!Number.isFinite(width)||width<=0||width>1024)at('INPUT_INVALID','텍스트 도형의 외곽선이 잘못되었습니다.');
-        else Object.assign(style,{stroke:st.outlineColor,strokeWidth:width,borderStyle:'solid'});
-      }
-      if(!readVisualStyle({el,st,kind,style,box,at}))continue;
-      let relation=relationFor(el,nodeId,kind);
-      if(editable&&kind==='text'&&el.hasAttribute('data-pptx-origin')){
-        const corners=['TopLeft','TopRight','BottomRight','BottomLeft'].map(side=>st[`border${side}Radius`]);
-        const uniform=corners.every(value=>value===corners[0]&&!value.includes('%')&&value.trim().split(/\s+/).length===1);
-        const sides=['Top','Right','Bottom','Left'].map(side=>({width:parseFloat(st[`border${side}Width`])||0,style:st[`border${side}Style`],color:st[`border${side}Color`]}));
-        const shown=sides.map(side=>side.width>0&&side.style!=='none'&&side.style!=='hidden'&&visibleColor(side.color));
-        const outline=st.outlineStyle!=='none'&&(parseFloat(st.outlineWidth)||0)>0&&visibleColor(st.outlineColor);
-        // CSS borders consume text-box space and paint inside the boundary;
-        // PPT shape strokes are centered. Do not silently move text or paint.
-        if(shown.some(Boolean))at('UNSUPPORTED_OBJECT','텍스트 도형의 CSS 테두리는 아직 원래 위치대로 보존할 수 없습니다.');
-        if(outline&&shown.some(Boolean))at('UNSUPPORTED_OBJECT','텍스트 도형의 테두리와 외곽선을 함께 보존할 수 없습니다.');
-        // Chromium rounds computed outline widths to device pixels, while
-        // the authored PPT-derived CSS retains the original fractional width.
-        const declaredOffset=parseFloat(el.style.outlineOffset),computedOffset=parseFloat(st.outlineOffset)||0;
-        const expectedOffset=Number.isFinite(declaredOffset)?declaredOffset===0?0:Math.sign(declaredOffset)*Math.max(1,Math.floor(Math.abs(declaredOffset)*devicePixelRatio))/devicePixelRatio:NaN;
-        const currentOffset=Number.isFinite(expectedOffset)&&Math.abs(expectedOffset-computedOffset)<.05?declaredOffset:computedOffset;
-        if(outline&&Math.abs(currentOffset+(style.strokeWidth||0)/2)>.05)at('UNSUPPORTED_OBJECT','텍스트 도형의 현재 외곽선 위치는 아직 보존할 수 없습니다.');
-        if(visibleColor(st.backgroundColor)&&st.backgroundClip.split(',').some(value=>{const clip=value.trim();return clip==='content-box'&&['Top','Right','Bottom','Left'].some(side=>(parseFloat(st[`padding${side}`])||0)>0)||['content-box','padding-box'].includes(clip)&&sides.some(side=>side.width>0);})){
-          at('UNSUPPORTED_OBJECT','텍스트 도형의 안쪽에만 칠하는 배경은 아직 보존할 수 없습니다.');
-        }
-        if(!uniform)at('UNSUPPORTED_OBJECT','텍스트 도형의 서로 다른 모서리는 아직 보존할 수 없습니다.');
-        if(relation&&(style.backgroundImage!=='none'||!uniform)){
-          diagnostics.push({code:'PPTX_OBJECT_SPLIT',severity:'warning',slideId:id,nodeId,sourceRef,message:'원래 하나였던 도형과 글자를 현재 배치대로 별도 객체로 저장합니다.'});
-          relation=null;
-        }
-      }
-      const stacking=[];for(let parent=el;parent&&parent!==root;parent=parent.parentElement){const ps=getComputedStyle(parent),container=parent.parentElement&&getComputedStyle(parent.parentElement);if(ps.zIndex!=='auto'&&(ps.position!=='static'||/^(inline-)?(grid|flex)$/.test(container?.display)))stacking.push(Number(ps.zIndex));if(ps.order!=='0')at('UNSUPPORTED_OBJECT','CSS order를 지정한 항목은 원본 DOM 순서로 정리해 주세요.');}
-      if(stacking.length>1)at('UNSUPPORTED_OBJECT','중첩된 CSS 겹침 문맥은 지원하지 않습니다.');
-      style.cssZIndex=stacking.at(-1)??0;
-      let content=kind==='image'?{assetId:el.dataset.assetId??null}:{};
-      const addBorderParts=()=>{
-        for(const {name,box,kind,style:appearance} of borderParts){
-          const base=`${nodeId}::border-${name}`;
-          let lineId=base,suffix=1;
-          while(seen.has(lineId)||elements.some(e=>e.id===lineId))lineId=`${base}-${++suffix}`;
-          seen.add(lineId);orderKeys.set(lineId,domOrder.get(el));
-          nodes.push({id:lineId,kind,boxCssPx:{...box},zOrder:order++,content:{},
-            style:{...appearance,opacity:1,cssZIndex:style.cssZIndex},sourceRef,parentId:null});
-          objects.push({nodeId:lineId,kind,boxCssPx:{...box}});
-        }
-      };
-      if(kind==='text'){const value=await readTextObject({el,st,nodeId,sourceRef,style,nativeList,nativeParagraphGroup,children,paragraphLines,warnBulletLayout,at,box,text,relation});box=value.box;content=value.content;}
-      if(kind==='image')content=readImageObject({el,st,at,content,nodeId,style,box,sourceRef});
-      if(kind==='chart'){content=await readChartObject({el,st,at,style,chart});if(content===null)continue;}
-      if(kind==='table'){content=await readTableObject({el,box,nodeId,style,sourceRef,at,warnBulletLayout});if(content===null)continue;}
       if(isSvg)content.inlineSvg=new XMLSerializer().serializeToString(el);
-      orderKeys.set(nodeId,domOrder.get(el));
-      if(kind==='text')addBorderParts();
+      orderKeys.set(nodeId,domOrder.get(el)+(kind==='text'?.5:0));
       nodes.push({id:nodeId,kind,boxCssPx:box,zOrder:order++,content,style,sourceRef,parentId:editable?(el.dataset.parentId??null):null,...(relation?{pptxOrigin:relation}:{})});
       objects.push({nodeId,kind,boxCssPx:box,...(kind==='text'?lineMetrics(el):{})});
-      if(kind!=='text')addBorderParts();
+      for(const part of borderParts){
+        const base=`${nodeId}::border-${part.name}`;let partId=base,suffix=1;
+        while(seen.has(partId)||elements.some(element=>element.id===partId))partId=`${base}-${++suffix}`;
+        seen.add(partId);orderKeys.set(partId,domOrder.get(el)+.1);
+        nodes.push({id:partId,kind:part.kind,boxCssPx:{...part.box},zOrder:order++,content:{},style:{...part.style,opacity:1,cssZIndex:style.cssZIndex},sourceRef,parentId:null});
+        objects.push({nodeId:partId,kind:part.kind,boxCssPx:{...part.box}});
+      }
       addDirect();
     }
     const layoutStable=JSON.stringify(initialLayout)===JSON.stringify(elements.map(boxOf));
@@ -908,7 +1137,7 @@ export async function measurePage({selector,profile,timeoutMs,sourceHadScripts,a
     if(!layoutStable)issue('RENDER_INCOMPLETE','측정 중 레이아웃 경계가 바뀌었습니다.',id);
     nodes.sort((a,b)=>a.style.cssZIndex-b.style.cssZIndex||(orderKeys.get(a.id)??0)-(orderKeys.get(b.id)??0)||a.zOrder-b.zOrder);nodes.forEach((n,i)=>{n.zOrder=i;});
     slides.push({id,widthCssPx:width,heightCssPx:height,background:{color:rootStyle.backgroundColor,image:rootStyle.backgroundImage},nodes,...(editable&&root.dataset.pptxTransition?{transition:JSON.parse(root.dataset.pptxTransition)}:{})});
-    measurements.push({slideId:id,referenceSize,renderScale,sourceTransformScale,layoutStable,objects,assetsReady:diagnostics.every(d=>d.code!=='RENDER_INCOMPLETE'),fontsReady:diagnostics.every(d=>d.code!=='FONT_UNAVAILABLE')});
+    measurements.push({slideId:id,referenceSize,renderScale,sourceTransformScale,layoutStable,objects,assetsReady:diagnostics.every(d=>d.code!=='RENDER_INCOMPLETE'||d.slideId&&d.slideId!==id),fontsReady:diagnostics.every(d=>d.code!=='FONT_UNAVAILABLE'||d.slideId&&d.slideId!==id)});
   }
   const layoutSnapshot=[...new Set([...document.querySelectorAll(selector)].flatMap(root=>[root,...root.querySelectorAll('*')]))].map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height];});
   return {slides,measurements,diagnostics,layoutSnapshot,fonts:[...fontAvailability].map(([family,available])=>({family,available,custom:customFonts.has(family)}))};

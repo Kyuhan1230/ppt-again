@@ -4,6 +4,7 @@ import {validatePngStructure} from './png-duotone.mjs';
 
 const MAX_WIDTH=8192,MAX_HEIGHT=32768,MAX_PIXELS=32000000,MAX_TILES=64,TILE_HEIGHT=1024,OVERLAP=2,MAX_MS=30000;
 const fail=message=>Object.assign(new Error(message),{code:'PAGINATION_UNSUPPORTED'});
+const tileFailure=(reasonKey,message)=>Object.assign(fail(message),{reasonKey});
 // close() is requested, not awaited. The owning worker must confirm context
 // termination and escalate to its process supervisor if cleanup does not end.
 const timeout=()=>Object.assign(fail('문서 타일 관측 시간이 초과되었습니다.'),{reasonKey:'PAGINATION_TIMEOUT',cleanupRequired:true});
@@ -57,9 +58,18 @@ async function captureChecked({page,rect,viewport,readState,timeoutMs}){
   const stateHash=await check(),hashes=[],edges=[];
   const capture=async tile=>{
     await check(stateHash);
-    const bytes=await beforeDeadline(()=>page.screenshot({fullPage:true,clip:{x:tile.x,y:tile.y,width:tile.width,height:tile.height},animations:'disabled',scale:'css',timeout:Math.max(1,Math.min(5000,deadline-Date.now()))}));
-    if(!(bytes instanceof Uint8Array)||!bytes.length||bytes.length>16*1024*1024)throw fail('문서 타일이 누락되었거나 너무 큽니다.');
-    const pixels=pngEdges(bytes,tile.width,tile.height);await check(stateHash);return {hash:sha256(bytes),pixels};
+    let bytes;
+    try{bytes=await beforeDeadline(()=>page.screenshot({fullPage:true,clip:{x:tile.x,y:tile.y,width:tile.width,height:tile.height},animations:'disabled',scale:'css',timeout:Math.max(1,Math.min(5000,deadline-Date.now()))}));}
+    catch(error){
+      if(error?.reasonKey==='PAGINATION_TIMEOUT')throw error;
+      throw error?.name==='TimeoutError'
+        ?tileFailure('PAGINATION_TILE_SCREENSHOT_TIMEOUT','문서 타일 캡처 시간이 초과되었습니다.')
+        :tileFailure('PAGINATION_TILE_SCREENSHOT_FAILED','문서 타일을 캡처하지 못했습니다.');
+    }
+    if(!(bytes instanceof Uint8Array)||!bytes.length||bytes.length>16*1024*1024)throw tileFailure('PAGINATION_TILE_INVALID_PNG','문서 타일 이미지가 올바르지 않습니다.');
+    let pixels;
+    try{pixels=pngEdges(bytes,tile.width,tile.height);}catch{throw tileFailure('PAGINATION_TILE_INVALID_PNG','문서 타일 이미지가 올바르지 않습니다.');}
+    await check(stateHash);return {hash:sha256(bytes),pixels};
   };
   for(const [index,tile] of tiles.entries()){
     const result=await capture(tile);hashes.push(result.hash);edges.push(result.pixels);

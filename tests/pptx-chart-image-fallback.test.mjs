@@ -17,7 +17,7 @@ async function fixture(){
  slide.addShape(ppt.ShapeType.rect,{x:1,y:5,w:1,h:.5,fill:{color:'225588'},objectName:'neighbor-shape'});
  slide.addTable([['Header','Value'],['Row','42']],{x:3,y:5,w:4,h:1,fontFace:'Arial',fontSize:16,objectName:'neighbor-table'});
  const parts=unzipSync(new Uint8Array(await ppt.write({outputType:'uint8array'})));
- const key='ppt/charts/chart1.xml',xml=strFromU8(parts[key]),changed=xml.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/>');assert.notEqual(changed,xml);parts[key]=strToU8(changed);return parts;
+ const key='ppt/charts/chart1.xml',xml=strFromU8(parts[key]),changed=xml.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/><c:style val="9"/>');assert.notEqual(changed,xml);parts[key]=strToU8(changed);return parts;
  })();return {...await originalPromise};
 }
 const render=async (_bytes,charts)=>charts.map(chart=>({slideNumber:chart.slideNumber,shapeId:chart.shapeId,bytes:png}));
@@ -27,12 +27,12 @@ test('unsupported chart is replaced in place while supported chart and text stay
  const slide=result.model.slides[0],image=slide.nodes.find(n=>n.id==='fallback-chart'),native=slide.nodes.find(n=>n.id==='editable-chart');
  assert.equal(image?.kind,'image');assert.equal(native?.kind,'chart');assert.ok(slide.nodes.some(n=>n.id==='safe-title'));
  assert.equal(slide.nodes.find(n=>n.id==='neighbor-shape')?.kind,'shape');assert.equal(slide.nodes.find(n=>n.id==='neighbor-table')?.kind,'table');
- const warning=result.diagnostics.find(d=>d.reasonKey==='PPTX_CHART_IMAGE_FALLBACK'&&d.objectName==='fallback-chart'&&d.slideNumber===1);assert.ok(warning);
- assert.match(publicDiagnostic(warning).message,/그림.*편집할 수 없습니다/);
+ const warning=result.diagnostics.find(d=>d.reasonKey==='PPTX_CHART_NATIVE_PRESERVED'&&d.objectName==='fallback-chart'&&d.slideNumber===1);assert.ok(warning);
+ assert.equal(image.content.preservedNative.kind,'chart');assert.match(publicDiagnostic(warning).message,/PowerPoint.*편집 가능/);
  assert.match(exportHtml(result.model).html,/data:image\/png;base64,/);
 });
 test('supported charts remain editable and never invoke PowerPoint',async()=>{
- const parts=await fixture(),key='ppt/charts/chart1.xml';parts[key]=strToU8(strFromU8(parts[key]).replace('<c:roundedCorners val="1"/>','<c:roundedCorners val="0"/>'));let calls=0;
+ const parts=await fixture(),key='ppt/charts/chart1.xml';parts[key]=strToU8(strFromU8(parts[key]).replace('<c:style val="9"/>',''));let calls=0;
  const result=await readPptx(zipSync(parts),{allowPartial:true},{renderChartImages:async()=>{calls++;return [];}});
  assert.equal(result.status,'parsed',JSON.stringify(result.diagnostics));assert.equal(calls,0);assert.equal(result.model.slides[0].nodes.filter(n=>n.kind==='chart').length,2);
 });
@@ -96,9 +96,9 @@ test('another chart data failure prevents any Office extraction',async()=>{
  assert.equal(result.status,'failed');assert.equal(calls,0);assert.ok(result.diagnostics.some(d=>d.code==='CHART_DATA_MISMATCH'&&d.objectName==='editable-chart'));
 });
 test('one failed chart reports its own location without mislabeling the other',async()=>{
- const parts=await fixture(),key='ppt/charts/chart2.xml',before=strFromU8(parts[key]);parts[key]=strToU8(before.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/>'));
+ const parts=await fixture(),key='ppt/charts/chart2.xml',before=strFromU8(parts[key]);parts[key]=strToU8(before.replace(/<c:roundedCorners(?:\s+val="[^"]*")?\s*\/>/,'<c:roundedCorners val="1"/><c:style val="9"/>'));
  const result=await readPptx(zipSync(parts),{allowPartial:true},{renderChartImages:async (_bytes,charts)=>charts.map((chart,i)=>i?{...chart,errorCode:'POWERPOINT_CHART_NOT_FOUND'}:{...chart,bytes:png})});
- assert.equal(result.status,'failed');assert.ok(result.diagnostics.some(d=>d.reasonKey==='PPTX_CHART_IMAGE_FALLBACK'&&d.objectName==='fallback-chart'));
+ assert.equal(result.status,'failed');assert.ok(result.diagnostics.some(d=>d.reasonKey==='PPTX_CHART_NATIVE_PRESERVED'&&d.objectName==='fallback-chart'));
  assert.ok(result.diagnostics.some(d=>d.reasonKey==='PPTX_CHART_IMAGE_NOT_FOUND'&&d.objectName==='editable-chart'));
  assert.ok(!result.diagnostics.some(d=>d.reasonKey==='PPTX_CHART_IMAGE_NOT_FOUND'&&d.objectName==='fallback-chart'));
 });

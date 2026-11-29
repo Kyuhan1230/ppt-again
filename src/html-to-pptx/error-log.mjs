@@ -9,13 +9,20 @@ const sourcePath=fileURLToPath(sourceUrl).replaceAll('\\','/');
 const sourceFiles=new Set([
   'browser-runtime.mjs','cli.mjs','conversion-worker.mjs','export-html.mjs','export.mjs',
   'input.mjs','job-runner.mjs','job-store.mjs','measure.mjs','powerpoint-chart-images.mjs',
-  'read-pptx.mjs','server.mjs'
+  'read-pptx.mjs','server.mjs','html-object-readers.mjs','html-object-writers.mjs',
+  'html-pagination.mjs','html-pagination-adapter.mjs','html-pagination-observer.mjs',
+  'html-regions.mjs','html-region-scan.mjs','html-selection.mjs','html-slide-deck.mjs',
+  'measure-pagination.mjs','pptx-object-readers.mjs','pptx-object-traversal.mjs','pptx-object-writers.mjs','pptx-package-reader.mjs','pptx-slide-reader.mjs','pptx-text-reader.mjs',
+  'slide-size-policy.mjs','native-size-normalization.mjs','preserved-chart.mjs','native-equations.mjs'
 ]);
-const operations=new Set(['analyze-html','analyze-html-selection','analyze-pptx','cli','export-html','export-pptx','http','inspect-html','preview-pptx','read-pptx','server-start']);
+const operations=new Set(['analyze-html','analyze-html-selection','analyze-pptx','inspect-html','cli','export-html','export-pptx','http','preview-pptx','read-pptx','server-start','edit-chart','inspect-chart']);
+export const safeLogOperation=value=>operations.has(value)?value:undefined;
 const errorCodes=new Set([
-  'ASSET_INVALID','ASSET_LIMIT','EXPORT_FAILED','INPUT_INVALID','INPUT_LIMIT',
+  'ASSET_INVALID','ASSET_LIMIT','BROWSER_LOAD_TIMEOUT','BROWSER_NAVIGATION_FAILED','EXPORT_FAILED','INPUT_INVALID','INPUT_LIMIT',
   'JOB_BUSY','JOB_CANCELLED','JOB_CLEANUP_FAILED','JOB_FAILED','JOB_MEMORY_LIMIT','JOB_OBSERVER_FAILED',
   'JOB_STORAGE_LIMIT','JOB_STORE_CLOSED','JOB_TIMEOUT','OBSERVER_ACCESS_DENIED',
+  'CHART_EDIT_CONFLICT','CHART_SHARED_DATA_UNSUPPORTED','CHART_PREVIEW_BACKGROUND_UNSUPPORTED','PRESERVED_PREVIEW_CHANGED','POWERPOINT_BUSY','POWERPOINT_UNAVAILABLE','POWERPOINT_TIMEOUT',
+  'POWERPOINT_EXPORT_FAILED','POWERPOINT_OPEN_FAILED','POWERPOINT_SECURITY_FAILED','POWERPOINT_CHART_NOT_FOUND','ABORTED',
   'OBSERVER_IDENTITY_UNAVAILABLE','OBSERVER_QUERY_FAILED','OBSERVER_TIMEOUT','OUTPUT_EXISTS','USAGE',
   'EACCES','EADDRINUSE','EADDRNOTAVAIL','ECONNRESET','EEXIST','EISDIR','EMFILE','ENOENT','ENOSPC',
   'ENOTDIR','EPERM','EPIPE','ERR_CHILD_PROCESS_STDIO_MAXBUFFER','ERR_INVALID_ARG_VALUE',
@@ -25,7 +32,6 @@ const errorNames=new Set(['Error','AbortError','AggregateError','RangeError','Re
 const signals=new Set(['SIGABRT','SIGHUP','SIGINT','SIGKILL','SIGSEGV','SIGTERM']);
 const phases=new Set(['initial','active','closing']);
 const sourceTypes=new Set(['html','pptx']);
-const logName=/^errors-(\d{4}-\d{2}-\d{2})(?:\.1)?\.log$/;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const nonNegativeInteger=value=>Number.isSafeInteger(value)&&value>=0;
 
@@ -74,8 +80,6 @@ function safeDiagnostic(item,slides){
   return error?{...diagnostic,error}:diagnostic;
 }
 
-export const safeLogOperation=value=>operations.has(value)?value:undefined;
-
 function errorRecord(event,time){
   const record={
     time:time.toISOString(),
@@ -102,14 +106,40 @@ function errorRecord(event,time){
   return record;
 }
 
-export function createErrorLogger({directory=defaultDirectory,maxBytes=1024*1024,retentionDays=7,now=()=>new Date()}={}){
+function conversionRecord(event,time){
+  const record=errorRecord(event,time);
+  const outcomes=new Set(['analyzed','generated','failed','cancelled']);
+  record.outcome=outcomes.has(event.outcome)?event.outcome:'failed';
+  if(['analyze','export','save','edit'].includes(event.phase))record.phase=event.phase;
+  for(const key of ['elapsedMs','outputBytes','slideCount'])if(nonNegativeInteger(event[key]))record[key]=event[key];
+  if(typeof event.partial==='boolean')record.partial=event.partial;
+  const diagnostics=Array.isArray(event.diagnostics)?event.diagnostics:[];
+  const slides=Array.isArray(event.slides)?event.slides:[];
+  const safe=diagnostics.filter(item=>item&&typeof item==='object').map(item=>safeDiagnostic(item,slides));
+  const groups=new Map();
+  for(const item of safe){
+    const key=JSON.stringify([item.code,item.severity,item.reasonKey??'']);
+    let group=groups.get(key);
+    if(!group){group={code:item.code,severity:item.severity,message:item.message,count:0,slideNumbers:[]};if(item.reasonKey)group.reasonKey=item.reasonKey;groups.set(key,group);}
+    group.count++;
+    if(Number.isSafeInteger(item.slideNumber)&&item.slideNumber>0&&!group.slideNumbers.includes(item.slideNumber)&&group.slideNumbers.length<200)group.slideNumbers.push(item.slideNumber);
+  }
+  record.diagnosticSummary=[...groups.values()].sort((a,b)=>(a.severity==='error'?-1:0)-(b.severity==='error'?-1:0)||b.count-a.count).slice(0,200);
+  if(groups.size>200)record.omittedSummaryCount=groups.size-200;
+  record.diagnostics=[...safe.filter(item=>item.severity==='error'),...safe.filter(item=>item.severity!=='error')].slice(0,200);
+  if(diagnostics.length>200)record.omittedDiagnosticCount=diagnostics.length-200;
+  return record;
+}
+
+function createBoundedLogger({directory=defaultDirectory,maxBytes=1024*1024,retentionDays=7,now=()=>new Date(),prefix,recordFor}){
+  const logName=new RegExp(`^${prefix}-(\\d{4}-\\d{2}-\\d{2})(?:\\.1)?\\.log$`);
   let queue=Promise.resolve();
   return event=>{
     queue=queue.then(async()=>{
       const time=now();
       const day=time.toISOString().slice(0,10);
       const cutoff=new Date(time.getTime()-(retentionDays-1)*86400000).toISOString().slice(0,10);
-      const line=JSON.stringify(errorRecord(event,time))+'\n';
+      const line=JSON.stringify(recordFor(event,time))+'\n';
       const bytes=Buffer.byteLength(line);
       if(bytes>maxBytes)return false;
 
@@ -118,10 +148,10 @@ export function createErrorLogger({directory=defaultDirectory,maxBytes=1024*1024
         const date=logName.exec(name)?.[1];
         if(date&&date<cutoff)await fs.unlink(path.join(directory,name)).catch(error=>{if(error.code!=='ENOENT')throw error;});
       }
-      const file=path.join(directory,`errors-${day}.log`);
+      const file=path.join(directory,`${prefix}-${day}.log`);
       const stat=await fs.lstat(file).catch(error=>{if(error.code!=='ENOENT')throw error;return null;});
       if(stat&&!stat.isFile())return false;
-      if(stat&&stat.size+bytes>maxBytes)await fs.rename(file,path.join(directory,`errors-${day}.1.log`));
+      if(stat&&stat.size+bytes>maxBytes)await fs.rename(file,path.join(directory,`${prefix}-${day}.1.log`));
       await fs.appendFile(file,line,{encoding:'utf8',mode:0o600});
       return true;
     }).catch(()=>false);
@@ -129,4 +159,7 @@ export function createErrorLogger({directory=defaultDirectory,maxBytes=1024*1024
   };
 }
 
+export const createErrorLogger=options=>createBoundedLogger({...options,prefix:'errors',recordFor:errorRecord});
+export const createConversionLogger=options=>createBoundedLogger({...options,prefix:'conversions',recordFor:conversionRecord});
 export const writeErrorLog=createErrorLogger();
+export const writeConversionLog=createConversionLogger();

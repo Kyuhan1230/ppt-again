@@ -51,7 +51,7 @@ export function readNativeTable(frame,{slideId,sourceId,boxCssPx,readText,readCo
       }
       if(themed&&!child(props,'solidFill')&&!child(props,'noFill'))issue('테마에서 상속된 표 배경은 지원하지 않습니다.');
       const style={...text.style,fill:readColor(child(props,'solidFill')),borders,padding:{left:px(props,'marL',91440),right:px(props,'marR',91440),top:px(props,'marT',45720),bottom:px(props,'marB',45720)},valign:({t:'top',ctr:'mid',b:'bottom'})[attr(props,'anchor','t')]};
-      cells.push({row,col,rowSpan,colSpan,text:text.content.text,runs:text.content.runs,...(text.content.paragraphs?{paragraphs:text.content.paragraphs}:{}),style});
+      cells.push({row,col,rowSpan,colSpan,text:text.content.text,runs:text.content.runs,...(text.content.paragraphs?{paragraphs:text.content.paragraphs}:{}),...(typeof text.content.latinLineBreak==='boolean'?{latinLineBreak:text.content.latinLineBreak}:{}),style});
     }
   }
   // PowerPoint can retain the old graphicFrame extent after adding rows. Its
